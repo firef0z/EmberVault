@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from flask import Flask, Response, jsonify, render_template, session
+from flask import Flask, Response, jsonify, render_template, request, session
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -25,6 +25,11 @@ from embervault_common.observability import (
     generate_metrics_response,
     get_logger,
     init_service_metrics,
+)
+from embervault_common.security.tokens import (
+    compare_tokens,
+    extract_bearer_token,
+    resolve_env_or_file,
 )
 from embervault_db.models.base import Base
 from embervault_db.session import create_session_factory
@@ -67,13 +72,35 @@ def create_app(
 
     # Security & session secret key
     sec_settings = SecuritySettings.load()
-    secret_key = (
-        sec_settings.secret_key.get_secret_value()
+    raw_secret_key = (
+        sec_settings.secret_key.get_secret_value().strip()
         if sec_settings.secret_key and sec_settings.secret_key.get_secret_value()
-        else "dev-secret-key-32-chars-long-minimum-random"
+        else ""
     )
+    insecure_defaults = {
+        "dev-secret-key-32-chars-long-minimum-random",
+        "super_secret_session_signing_key_32_chars_min",
+    }
+    if settings.env == "prod" and not app.config.get("TESTING"):
+        if not raw_secret_key or raw_secret_key in insecure_defaults or len(raw_secret_key) < 32:
+            raise RuntimeError(
+                "EMBERVAULT_SECRET_KEY (or EMBERVAULT_SECRET_KEY_FILE) must be set to a random "
+                "value of at least 32 characters in production."
+            )
+    secret_key = raw_secret_key or "dev-secret-key-32-chars-long-minimum-random"
     app.config["SECRET_KEY"] = secret_key
     app.config["SETTINGS"] = settings
+
+    internal_api_token = (
+        sec_settings.internal_api_token.get_secret_value().strip()
+        if sec_settings.internal_api_token
+        else ""
+    )
+    explicit_metrics_token = resolve_env_or_file(
+        "EMBERVAULT_METRICS_TOKEN", "EMBERVAULT_METRICS_TOKEN_FILE"
+    )
+    app.config["METRICS_TOKEN"] = explicit_metrics_token or internal_api_token
+    app.config["METRICS_TOKEN_EXPLICIT"] = bool(explicit_metrics_token)
 
     # Initialize Database session factory
     if session_factory is None:
@@ -285,8 +312,36 @@ def create_app(
             )
 
     @app.route("/metrics", methods=["GET"])
-    def metrics() -> Response:
+    def metrics() -> Response | tuple[Response, int]:
         """Prometheus metrics scrape endpoint."""
+        expected_metrics_token = str(app.config.get("METRICS_TOKEN") or "").strip()
+        require_metrics_auth = (
+            settings.env == "prod" and not app.config.get("TESTING")
+        ) or bool(app.config.get("METRICS_TOKEN_EXPLICIT"))
+        if require_metrics_auth:
+            if not expected_metrics_token:
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "error": "service_misconfigured",
+                            "message": "Metrics authentication token is not configured.",
+                        }
+                    ),
+                    503,
+                )
+            provided = extract_bearer_token(request.headers.get("Authorization"))
+            if not provided or not compare_tokens(provided, expected_metrics_token):
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "error": "unauthorized",
+                            "message": "Invalid or missing metrics token.",
+                        }
+                    ),
+                    401,
+                )
         data, content_type = generate_metrics_response(
             session_factory=app.config.get("SESSION_FACTORY")
         )

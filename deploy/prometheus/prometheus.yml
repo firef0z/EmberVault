@@ -8,6 +8,9 @@ scrape_configs:
   # 1. EmberVault Web App Service
   - job_name: "embervault-app"
     metrics_path: "/metrics"
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/internal_api_token
     static_configs:
       - targets: ["app:8080"]
         labels:
@@ -17,6 +20,9 @@ scrape_configs:
   # 2. EmberVault Orchestrator Service
   - job_name: "embervault-orchestrator"
     metrics_path: "/metrics"
+    authorization:
+      type: Bearer
+      credentials_file: /run/secrets/internal_api_token
     static_configs:
       - targets: ["orchestrator:8081"]
         labels:

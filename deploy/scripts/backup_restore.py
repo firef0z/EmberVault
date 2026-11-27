@@ -52,6 +52,7 @@ def create_backup(
     output_path: Path,
     database_url: str | None = None,
     master_key_id: str | None = None,
+    strict: bool = False,
 ) -> Path:
     """Create a secured EmberVault backup archive."""
     output_path = output_path.resolve()
@@ -77,8 +78,11 @@ def create_backup(
                 cmd.extend(["-h", host, "-p", port, "-U", user, db])
 
             print(f"[BACKUP] Running pg_dump to {dump_sql.name}...")
-            res = subprocess.run(cmd, stdout=open(dump_sql, "w", encoding="utf-8"), check=False)
+            with open(dump_sql, "w", encoding="utf-8") as dump_f:
+                res = subprocess.run(cmd, stdout=dump_f, check=False)
             if res.returncode != 0:
+                if strict:
+                    raise RuntimeError(f"pg_dump failed with exit code {res.returncode}")
                 print(
                     f"[WARN] pg_dump exited with code {res.returncode}. Creating metadata snapshot."
                 )
@@ -87,6 +91,8 @@ def create_backup(
                     encoding="utf-8",
                 )
         else:
+            if strict:
+                raise RuntimeError("pg_dump not found in PATH")
             print("[WARN] pg_dump not found in PATH. Writing placeholder schema marker.")
             dump_sql.write_text(
                 "-- pg_dump utility not installed on current host.\n", encoding="utf-8"
@@ -101,7 +107,7 @@ def create_backup(
         )
         manifest = {
             "version": "1.0",
-            "app_version": "1.0.0",
+            "app_version": "1.0.1",
             "timestamp": datetime.now(UTC).isoformat(),
             "master_key_id": active_master_key_id,
             "database_dump_sha256": _compute_sha256(dump_sql),
@@ -115,6 +121,11 @@ def create_backup(
         with tarfile.open(output_path, "w:gz") as tar:
             tar.add(manifest_file, arcname="manifest.json")
             tar.add(dump_sql, arcname="database.sql")
+
+        try:
+            os.chmod(output_path, 0o600)
+        except OSError:
+            pass
 
     archive_sha = _compute_sha256(output_path)
     print(f"[SUCCESS] Backup created successfully: {output_path}")
@@ -130,12 +141,21 @@ def verify_backup(archive_path: Path) -> dict[str, str]:
 
     with tarfile.open(archive_path, "r:gz") as tar:
         manifest_member = tar.getmember("manifest.json")
-        manifest_bytes = tar.extractfile(manifest_member).read()  # type: ignore[union-attr]
-        manifest = json.loads(manifest_bytes.decode("utf-8"))
+        manifest_f = tar.extractfile(manifest_member)
+        if manifest_f is None:
+            raise ValueError("manifest.json is not a regular file in archive")
+        with manifest_f:
+            manifest = json.loads(manifest_f.read().decode("utf-8"))
 
         sql_member = tar.getmember("database.sql")
-        sql_bytes = tar.extractfile(sql_member).read()  # type: ignore[union-attr]
-        computed_sql_sha = hashlib.sha256(sql_bytes).hexdigest()
+        sql_f = tar.extractfile(sql_member)
+        if sql_f is None:
+            raise ValueError("database.sql is not a regular file in archive")
+        hasher = hashlib.sha256()
+        with sql_f:
+            while chunk := sql_f.read(65536):
+                hasher.update(chunk)
+        computed_sql_sha = hasher.hexdigest()
 
         if computed_sql_sha != manifest.get("database_dump_sha256"):
             raise ValueError(
@@ -167,7 +187,7 @@ def restore_backup(
     with tempfile.TemporaryDirectory(prefix="embervault_restore_") as tmp_dir:
         tmp = Path(tmp_dir)
         with tarfile.open(archive_path, "r:gz") as tar:
-            tar.extractall(path=tmp)
+            tar.extractall(path=tmp, filter="data")
 
         dump_sql = tmp / "database.sql"
         psql_bin = shutil.which("psql")
@@ -227,7 +247,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.action == "backup":
-        create_backup(args.output, database_url=args.database_url)
+        create_backup(args.output, database_url=args.database_url, strict=True)
     elif args.action == "verify":
         verify_backup(args.file)
     elif args.action == "restore":

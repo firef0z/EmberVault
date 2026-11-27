@@ -33,10 +33,7 @@ def get_url() -> str:
     if "DATABASE_URL" in os.environ and os.environ["DATABASE_URL"]:
         return os.environ["DATABASE_URL"]
 
-    try:
-        return DatabaseSettings.load().resolved_database_url
-    except Exception:
-        return "postgresql+psycopg://embervault:secret@postgres:5432/embervault"
+    return DatabaseSettings.load().resolved_database_url
 
 
 def run_migrations_offline() -> None:

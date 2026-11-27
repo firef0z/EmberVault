@@ -486,3 +486,41 @@ def test_parse_ad_diagnostic() -> None:
 
     assert parse_ad_diagnostic(None) is None
     assert parse_ad_diagnostic("unrelated message") is None
+
+
+def test_ldap_starttls_downgrade_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify check_ldap_connectivity and authenticate_ldap_user fail closed if StartTLS fails."""
+    from unittest.mock import MagicMock
+
+    from embervault_common.security import ldap as ldap_mod
+
+    mock_conn = MagicMock()
+    mock_conn.closed = False
+    mock_conn.start_tls.return_value = False
+    monkeypatch.setattr(ldap_mod, "Connection", lambda **kwargs: mock_conn)
+
+    cfg = LdapConfig(
+        server_url="ldap://dc.azienda.local:389",
+        require_tls=True,
+        bind_dn="cn=svc,dc=azienda,dc=local",
+        bind_password="SuperSecretBindPassword!",
+        base_dn="dc=azienda,dc=local",
+    )
+
+    assert "SuperSecretBindPassword!" not in repr(cfg)
+
+    ok, msg, details = ldap_mod.check_ldap_connectivity(cfg)
+    assert ok is False
+    assert "StartTLS" in msg
+    assert details.get("start_tls") is False
+    assert "bind_password_length" not in details
+    mock_conn.bind.assert_not_called()
+    assert mock_conn.unbind.call_count == 1
+
+    mock_conn.reset_mock()
+    ok_auth, err_auth, info_auth = ldap_mod.authenticate_ldap_user(cfg, "jdoe", "UserPass123!")
+    assert ok_auth is False
+    assert info_auth is None
+    assert err_auth is not None and "StartTLS" in err_auth
+    mock_conn.bind.assert_not_called()
+    assert mock_conn.unbind.call_count == 1

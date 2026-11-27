@@ -477,5 +477,306 @@ def test_backup_create_and_verify() -> None:
         # Verify backup integrity
         manifest = verify_backup(created_path)
         assert manifest["master_key_id"] == "test-key-v1"
-        assert manifest["app_version"] == "1.0.0"
+        assert manifest["app_version"] == "1.0.1"
         assert "database_dump_sha256" in manifest
+
+
+def test_restore_backup_blocks_tar_slip(tmp_path: Path) -> None:
+    """Ensure restore_backup uses tar extraction filter to block path-traversal members."""
+    import hashlib
+    import io
+    import json
+    import tarfile
+    from deploy.scripts.backup_restore import restore_backup
+
+    sql_bytes = b"-- dummy sql\n"
+    manifest_bytes = json.dumps(
+        {
+            "version": "1.0",
+            "app_version": "1.0.0",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "master_key_id": "v1",
+            "database_dump_sha256": hashlib.sha256(sql_bytes).hexdigest(),
+        }
+    ).encode("utf-8")
+
+    malicious_tar = tmp_path / "malicious.tar.gz"
+    with tarfile.open(malicious_tar, "w:gz") as tar:
+        m_info = tarfile.TarInfo("manifest.json")
+        m_info.size = len(manifest_bytes)
+        tar.addfile(m_info, io.BytesIO(manifest_bytes))
+
+        s_info = tarfile.TarInfo("database.sql")
+        s_info.size = len(sql_bytes)
+        tar.addfile(s_info, io.BytesIO(sql_bytes))
+
+        evil_bytes = b"pwned"
+        e_info = tarfile.TarInfo("../evil.txt")
+        e_info.size = len(evil_bytes)
+        tar.addfile(e_info, io.BytesIO(evil_bytes))
+
+    with pytest.raises(tarfile.TarError):
+        restore_backup(malicious_tar, confirm=True)
+
+    assert not (tmp_path / "evil.txt").exists()
+
+
+def test_generate_secrets_sets_container_readable_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensure generate_secrets grants read permissions to container GID 10001 for existing & new files."""
+    from unittest.mock import MagicMock
+
+    from deploy.scripts import generate_secrets as gs
+
+    secrets_dir = tmp_path / "secrets"
+    secrets_dir.mkdir()
+    existing_file = secrets_dir / "internal_api_token.txt"
+    existing_file.write_text("existing-token\n", encoding="utf-8")
+
+    chown_mock = MagicMock()
+    chmod_mock = MagicMock()
+    monkeypatch.setattr(gs.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(gs.os, "chown", chown_mock, raising=False)
+    monkeypatch.setattr(gs.os, "chmod", chmod_mock)
+
+    gs.generate_secrets(secrets_dir, force=False)
+
+    assert existing_file.read_text(encoding="utf-8") == "existing-token\n"
+    chown_calls = {call.args for call in chown_mock.call_args_list}
+    assert (existing_file, 0, gs.CONTAINER_SECRET_GID) in chown_calls
+    assert (secrets_dir / "master_key.txt", 0, gs.CONTAINER_SECRET_GID) in chown_calls
+    chmod_calls = {call.args for call in chmod_mock.call_args_list}
+    assert (secrets_dir, 0o700) in chmod_calls
+    assert (existing_file, 0o640) in chmod_calls
+    assert (secrets_dir / "master_key.txt", 0o640) in chmod_calls
+
+    chmod_mock.reset_mock()
+    chown_mock.reset_mock()
+    monkeypatch.setattr(gs.os, "geteuid", lambda: 1000, raising=False)
+    gs.generate_secrets(secrets_dir, force=False)
+
+    chown_mock.assert_not_called()
+    chmod_calls_nonroot = {call.args for call in chmod_mock.call_args_list}
+    assert (existing_file, 0o644) in chmod_calls_nonroot
+
+
+def test_migrate_credentials_master_key_across_same_key_id(db_session: Session) -> None:
+    """Verify legacy v1 -> new v1 master key migration across all 5 encrypted tables."""
+    from uuid import uuid4
+
+    from embervault_common.security.crypto import DecryptionError, KeyRing, decrypt_blob_to_str, encrypt_blob
+    from embervault_db.models import (
+        NotificationChannel,
+        Proxy,
+        RcloneRemote,
+        Role,
+        Setting,
+        User,
+        UserMfaFactor,
+    )
+    from embervault_db.rotation import LEGACY_DEFAULT_MASTER_KEY, migrate_credentials_master_key
+
+    legacy_ring = KeyRing(keys={"v1": LEGACY_DEFAULT_MASTER_KEY}, primary_key_id="v1")
+    new_key = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    new_ring = KeyRing(keys={"v1": new_key}, primary_key_id="v1")
+
+    remote_id = uuid4()
+    proxy_id = uuid4()
+    channel_id = uuid4()
+    user_id = uuid4()
+    role_id = uuid4()
+
+    role = Role(id=role_id, name="legacy-mfa-role")
+    db_session.add(role)
+    db_session.flush()
+
+    remote = RcloneRemote(
+        id=remote_id,
+        name="legacy-remote",
+        backend_type="s3",
+        config_encrypted=encrypt_blob(
+            '{"secret_access_key": "top-secret"}',
+            key_ring=legacy_ring,
+            key_id="v1",
+            aad=f"remote:{remote_id}",
+        ),
+        public_params={},
+        secret_field_names=["secret_access_key"],
+        version=1,
+        is_enabled=True,
+    )
+    proxy = Proxy(
+        id=proxy_id,
+        name="legacy-proxy",
+        host="proxy.local",
+        port=8443,
+        token_encrypted=encrypt_blob(
+            "proxy-bearer-secret-token-32chars",
+            key_ring=legacy_ring,
+            key_id="v1",
+            aad=f"proxy:{proxy_id}",
+        ),
+        cert_fingerprint_sha256="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        is_enabled=True,
+    )
+    channel = NotificationChannel(
+        id=channel_id,
+        name="legacy-alerts",
+        channel_type="email",
+        url_encrypted=encrypt_blob(
+            "slack://TokenA/TokenB/TokenC",
+            key_ring=legacy_ring,
+            key_id="v1",
+            aad=f"notification_channel:{channel_id}",
+        ),
+        enabled=True,
+    )
+    user = User(
+        id=user_id,
+        username="mfa_legacy_user",
+        email="mfa_legacy@example.com",
+        password_hash="x",
+        role_id=role.id,
+        auth_source="local",
+        is_active=True,
+    )
+    db_session.add(user)
+    db_session.flush()
+
+    mfa = UserMfaFactor(
+        id=uuid4(),
+        user_id=user_id,
+        type="totp",
+        label="Legacy TOTP",
+        secret_encrypted=encrypt_blob(
+            "JBSWY3DPEHPK3PXP",
+            key_ring=legacy_ring,
+            key_id="v1",
+            aad=f"user-totp:{user_id}",
+        ),
+    )
+    setting = Setting(
+        key="ldap_bind_password",
+        value=None,
+        value_encrypted=encrypt_blob(
+            "ldap-legacy-bind-pass",
+            key_ring=legacy_ring,
+            key_id="v1",
+            aad="setting:ldap_bind_password",
+        ),
+    )
+    db_session.add_all([remote, proxy, channel, mfa, setting])
+    db_session.flush()
+
+    summary = migrate_credentials_master_key(
+        db_session,
+        old_key=LEGACY_DEFAULT_MASTER_KEY,
+        new_key=new_key,
+        target_key_id="v1",
+    )
+    assert summary == {
+        "remotes": 1,
+        "proxies": 1,
+        "notification_channels": 1,
+        "mfa_factors": 1,
+        "settings": 1,
+        "total": 5,
+    }
+
+    assert (
+        decrypt_blob_to_str(remote.config_encrypted, key_ring=new_ring, aad=f"remote:{remote_id}")
+        == '{"secret_access_key": "top-secret"}'
+    )
+    assert (
+        decrypt_blob_to_str(proxy.token_encrypted, key_ring=new_ring, aad=f"proxy:{proxy_id}")
+        == "proxy-bearer-secret-token-32chars"
+    )
+    assert (
+        decrypt_blob_to_str(
+            channel.url_encrypted,
+            key_ring=new_ring,
+            aad=f"notification_channel:{channel_id}",
+        )
+        == "slack://TokenA/TokenB/TokenC"
+    )
+    assert (
+        decrypt_blob_to_str(mfa.secret_encrypted, key_ring=new_ring, aad=f"user-totp:{user_id}")
+        == "JBSWY3DPEHPK3PXP"
+    )
+
+    # Also verify UserRepository.reencrypt_user_mfa_factors works with production user-totp AAD
+    from embervault_common.security.crypto import get_default_key_ring, set_default_key_ring
+    from embervault_db.repositories.user_repository import UserRepository
+
+    prev_ring = get_default_key_ring()
+    rot_ring = KeyRing(keys={"v1": new_key, "v2": LEGACY_DEFAULT_MASTER_KEY}, primary_key_id="v2")
+    try:
+        set_default_key_ring(rot_ring)
+        assert UserRepository.reencrypt_user_mfa_factors(db_session, new_key_id="v2") == 1
+        assert (
+            decrypt_blob_to_str(
+                mfa.secret_encrypted, key_ring=rot_ring, aad=f"user-totp:{user_id}"
+            )
+            == "JBSWY3DPEHPK3PXP"
+        )
+    finally:
+        set_default_key_ring(prev_ring)
+    # Restore v1 blob for idempotency check below
+    mfa.secret_encrypted = encrypt_blob(
+        "JBSWY3DPEHPK3PXP", key_ring=new_ring, key_id="v1", aad=f"user-totp:{user_id}"
+    )
+    db_session.flush()
+    assert setting.value_encrypted is not None
+    assert (
+        decrypt_blob_to_str(
+            setting.value_encrypted,
+            key_ring=new_ring,
+            aad="setting:ldap_bind_password",
+        )
+        == "ldap-legacy-bind-pass"
+    )
+
+    with pytest.raises(DecryptionError):
+        decrypt_blob_to_str(remote.config_encrypted, key_ring=legacy_ring, aad=f"remote:{remote_id}")
+
+    # Idempotent second run skips all already-migrated records
+    second_summary = migrate_credentials_master_key(
+        db_session,
+        old_key=LEGACY_DEFAULT_MASTER_KEY,
+        new_key=new_key,
+        target_key_id="v1",
+    )
+    assert second_summary["total"] == 0
+
+    # Wrong old_key on an un-migrated record raises DecryptionError
+    other_ring = KeyRing(
+        keys={"v1": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        primary_key_id="v1",
+    )
+    remote2_id = uuid4()
+    db_session.add(
+        RcloneRemote(
+            id=remote2_id,
+            name="custom-old-remote",
+            backend_type="s3",
+            config_encrypted=encrypt_blob(
+                '{"secret": "123"}',
+                key_ring=other_ring,
+                key_id="v1",
+                aad=f"remote:{remote2_id}",
+            ),
+            public_params={},
+            secret_field_names=["secret"],
+            version=1,
+            is_enabled=True,
+        )
+    )
+    db_session.flush()
+    with pytest.raises(DecryptionError):
+        migrate_credentials_master_key(
+            db_session,
+            old_key=LEGACY_DEFAULT_MASTER_KEY,
+            new_key=new_key,
+            target_key_id="v1",
+        )

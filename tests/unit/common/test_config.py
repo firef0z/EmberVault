@@ -124,6 +124,19 @@ def test_database_settings_url_resolution() -> None:
         db2.resolved_database_url == "postgresql+psycopg://custom:secret@db.external:5432/customdb"
     )
 
+    # Special characters in postgres_user / postgres_password are safely percent-encoded
+    db3 = DatabaseSettings(
+        postgres_host="pg.internal",
+        postgres_port=5432,
+        postgres_user="user@domain",
+        postgres_password="p@ss:w/ord#1%2",  # type: ignore[arg-type]
+        postgres_db="embervault",
+    )
+    assert (
+        db3.resolved_database_url
+        == "postgresql+psycopg://user%40domain:p%40ss%3Aw%2Ford%231%252@pg.internal:5432/embervault"
+    )
+
 
 def test_file_secrets_resolution_and_precedence() -> None:
     """Test reading secrets from files via *_FILE environment variables."""
@@ -180,17 +193,36 @@ def test_proxy_settings_token_validation() -> None:
     assert proxy.proxy_max_concurrent_tasks == 1
 
 
-def test_proxy_token_file_loading() -> None:
-    """Test loading proxy TOKEN via TOKEN_FILE."""
+def test_proxy_token_file_loading(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test loading proxy TOKEN via TOKEN_FILE without clobbering other fields."""
     valid_token = "b" * 48
     with tempfile.NamedTemporaryFile("w", delete=False) as f:
         f.write(f"\n  {valid_token}  \n")
         file_path = f.name
 
     try:
-        os.environ["TOKEN_FILE"] = file_path
+        monkeypatch.setenv("TOKEN_FILE", file_path)
         proxy = ProxySettings.load()
         assert proxy.token.get_secret_value() == valid_token
+        assert proxy.proxy_rclone_bin == "rclone"
+    finally:
+        Path(file_path).unlink(missing_ok=True)
+
+
+def test_database_url_file_does_not_overwrite_postgres_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Test loading DATABASE_URL_FILE does not overwrite postgres_password."""
+    db_url = "postgresql+psycopg://custom:pass@db.local:5432/ember"
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write(f"{db_url}\n")
+        file_path = f.name
+
+    try:
+        monkeypatch.setenv("DATABASE_URL_FILE", file_path)
+        db = DatabaseSettings.load()
+        assert db.resolved_database_url == db_url
+        assert db.postgres_password.get_secret_value() == ""
     finally:
         Path(file_path).unlink(missing_ok=True)
 

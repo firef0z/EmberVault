@@ -4,8 +4,34 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import secrets
+from pathlib import Path
 from typing import Literal
+
+
+def resolve_env_or_file(env_var: str, file_env_var: str | None = None) -> str:
+    """Resolve a secret or token from a *_FILE path or direct environment variable."""
+    if file_env_var:
+        file_path_str = os.environ.get(file_env_var, "").strip()
+        if file_path_str:
+            file_path = Path(file_path_str)
+            if not file_path.is_file():
+                raise RuntimeError(
+                    f"Configuration error: file specified in {file_env_var}='{file_path_str}' does not exist."
+                )
+            return file_path.read_text(encoding="utf-8").strip()
+    return os.environ.get(env_var, "").strip()
+
+
+def extract_bearer_token(auth_header: str | None) -> str:
+    """Extract Bearer token from an Authorization header."""
+    if not auth_header:
+        return ""
+    parts = auth_header.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == "bearer":
+        return parts[1].strip()
+    return ""
 
 
 def compare_tokens(token_a: str | bytes, token_b: str | bytes) -> bool:

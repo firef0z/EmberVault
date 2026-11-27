@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import datetime
-import io
+import hashlib
+import hmac
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -41,6 +44,34 @@ from embervault_proxy.runner import SecretRedactor, get_task_runner
 logger = get_logger("embervault_proxy.api")
 
 proxy_api = Blueprint("proxy_api", __name__, url_prefix="/v1")
+
+_RCLONE_UPGRADE_LOCK = threading.Lock()
+MAX_RCLONE_ZIP_BYTES = 100 * 1024 * 1024
+MAX_RCLONE_BIN_BYTES = 150 * 1024 * 1024
+_RCLONE_DOWNLOAD_CHUNK_BYTES = 64 * 1024
+
+
+def _parse_rclone_sha256sums(sums_text: str, filename: str) -> str | None:
+    """Extract and validate a lowercase SHA-256 hex digest for *filename* from SHA256SUMS."""
+    for raw_line in sums_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        digest, candidate = parts[0].lower(), parts[1].strip()
+        if candidate.startswith("*"):
+            candidate = candidate[1:]
+        if candidate.startswith("./"):
+            candidate = candidate[2:]
+        if (
+            candidate == filename
+            and len(digest) == 64
+            and all(ch in "0123456789abcdef" for ch in digest)
+        ):
+            return digest
+    return None
 
 # Process startup time for uptime tracking
 START_TIME: float = time.time()
@@ -1186,46 +1217,124 @@ def upgrade_rclone() -> Response:
     bin_dir = state_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     target_bin = bin_dir / bin_filename
-    temp_bin = bin_dir / f"{bin_filename}.tmp"
 
     zip_name = f"rclone-v{target_ver}-{os_str}-{arch_str}.zip"
-    urls = [
-        f"https://downloads.rclone.org/v{target_ver}/{zip_name}",
-        f"https://github.com/rclone/rclone/releases/download/v{target_ver}/{zip_name}",
+    mirrors = [
+        (
+            f"https://downloads.rclone.org/v{target_ver}/{zip_name}",
+            f"https://downloads.rclone.org/v{target_ver}/SHA256SUMS",
+        ),
+        (
+            f"https://github.com/rclone/rclone/releases/download/v{target_ver}/{zip_name}",
+            f"https://github.com/rclone/rclone/releases/download/v{target_ver}/SHA256SUMS",
+        ),
     ]
 
-    zip_bytes: bytes | None = None
-    download_err: str = ""
-
-    mock_success = payload.get("mock_success")
-    if mock_success:
-        mock_content = (
-            f"@echo off\necho rclone v{target_ver}\n"
-            if system_os == "windows"
-            else f"#!/bin/sh\necho rclone v{target_ver}\n"
+    if not _RCLONE_UPGRADE_LOCK.acquire(blocking=False):
+        return make_response(
+            jsonify(
+                {
+                    "error": "upgrade_in_progress",
+                    "message": "Another rclone upgrade is already in progress",
+                }
+            ),
+            409,
         )
-        temp_bin.write_text(mock_content)
-        try:
-            temp_bin.chmod(0o755)
-        except Exception:
-            pass
-    else:
-        for u in urls:
-            try:
-                import requests
 
-                logger.info("downloading_rclone_binary", url=u, version=target_ver)
-                resp = requests.get(u, timeout=30.0, headers={"User-Agent": "EmberVault-Proxy"})
-                if resp.status_code == 200 and len(resp.content) > 1000:
-                    zip_bytes = resp.content
-                    break
-                else:
-                    download_err = f"HTTP {resp.status_code}"
+    zip_tmp: Path | None = None
+    temp_bin: Path | None = None
+    try:
+        zip_fd, raw_zip_tmp = tempfile.mkstemp(
+            dir=bin_dir, prefix=f".{zip_name}.", suffix=".tmp"
+        )
+        os.close(zip_fd)
+        zip_tmp = Path(raw_zip_tmp)
+
+        bin_fd, raw_temp_bin = tempfile.mkstemp(
+            dir=bin_dir, prefix=f".{bin_filename}.", suffix=".tmp"
+        )
+        os.close(bin_fd)
+        temp_bin = Path(raw_temp_bin)
+
+        download_err = ""
+        downloaded_verified = False
+
+        import requests
+
+        req_headers = {"User-Agent": "EmberVault-Proxy"}
+        for zip_url, sums_url in mirrors:
+            try:
+                sums_resp = requests.get(sums_url, timeout=30.0, headers=req_headers)
+                if sums_resp.status_code != 200:
+                    download_err = f"SHA256SUMS HTTP {sums_resp.status_code}"
+                    continue
+                expected_sha256 = _parse_rclone_sha256sums(sums_resp.text, zip_name)
+                if not expected_sha256:
+                    download_err = f"Missing checksum entry for {zip_name}"
+                    continue
+
+                logger.info("downloading_rclone_binary", url=zip_url, version=target_ver)
+                zip_resp = requests.get(zip_url, timeout=30.0, headers=req_headers, stream=True)
+                try:
+                    if zip_resp.status_code != 200:
+                        download_err = f"HTTP {zip_resp.status_code}"
+                        continue
+
+                    hasher = hashlib.sha256()
+                    total_zip_bytes = 0
+                    with open(zip_tmp, "wb") as zf_out:
+                        for chunk in zip_resp.iter_content(
+                            chunk_size=_RCLONE_DOWNLOAD_CHUNK_BYTES
+                        ):
+                            if not chunk:
+                                continue
+                            total_zip_bytes += len(chunk)
+                            if total_zip_bytes > MAX_RCLONE_ZIP_BYTES:
+                                return make_response(
+                                    jsonify(
+                                        {
+                                            "error": "download_failed",
+                                            "message": "RClone archive exceeds maximum allowed size",
+                                        }
+                                    ),
+                                    502,
+                                )
+                            hasher.update(chunk)
+                            zf_out.write(chunk)
+                finally:
+                    close_fn = getattr(zip_resp, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+
+                if total_zip_bytes <= 0:
+                    download_err = "Empty archive downloaded"
+                    continue
+
+                actual_sha256 = hasher.hexdigest().lower()
+                if not hmac.compare_digest(actual_sha256, expected_sha256):
+                    logger.warning(
+                        "rclone_checksum_mismatch",
+                        url=zip_url,
+                        expected=expected_sha256,
+                        actual=actual_sha256,
+                    )
+                    return make_response(
+                        jsonify(
+                            {
+                                "error": "checksum_mismatch",
+                                "message": "RClone archive SHA-256 verification failed",
+                            }
+                        ),
+                        502,
+                    )
+
+                downloaded_verified = True
+                break
             except Exception as exc:
                 download_err = str(exc)
-                logger.warning("rclone_download_url_failed", url=u, error=str(exc))
+                logger.warning("rclone_download_url_failed", url=zip_url, error=str(exc))
 
-        if not zip_bytes:
+        if not downloaded_verified:
             return make_response(
                 jsonify(
                     {
@@ -1237,10 +1346,12 @@ def upgrade_rclone() -> Response:
             )
 
         try:
-            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            with zipfile.ZipFile(zip_tmp) as zf:
                 target_member = None
                 for member in zf.namelist():
-                    if member.endswith(f"/{bin_filename}") or member == bin_filename:
+                    if (
+                        member.endswith(f"/{bin_filename}") or member == bin_filename
+                    ) and not member.endswith("/"):
                         target_member = member
                         break
                 if not target_member:
@@ -1253,15 +1364,26 @@ def upgrade_rclone() -> Response:
                         ),
                         500,
                     )
+                extracted_bytes = 0
                 with zf.open(target_member) as src_f, open(temp_bin, "wb") as dst_f:
-                    dst_f.write(src_f.read())
+                    while chunk := src_f.read(_RCLONE_DOWNLOAD_CHUNK_BYTES):
+                        extracted_bytes += len(chunk)
+                        if extracted_bytes > MAX_RCLONE_BIN_BYTES:
+                            return make_response(
+                                jsonify(
+                                    {
+                                        "error": "extract_failed",
+                                        "message": "Extracted binary exceeds maximum allowed size",
+                                    }
+                                ),
+                                502,
+                            )
+                        dst_f.write(chunk)
                 try:
                     temp_bin.chmod(0o755)
                 except Exception:
                     pass
         except Exception as exc:
-            if temp_bin.exists():
-                temp_bin.unlink(missing_ok=True)
             return make_response(
                 jsonify(
                     {"error": "extract_failed", "message": f"Failed extracting archive: {exc}"}
@@ -1269,66 +1391,66 @@ def upgrade_rclone() -> Response:
                 500,
             )
 
-    prev_version = get_rclone_version()
-    try:
-        proc = subprocess.run(
-            [str(temp_bin), "version"], capture_output=True, text=True, timeout=5, check=False
-        )
-        if proc.returncode != 0:
-            if temp_bin.exists():
-                temp_bin.unlink(missing_ok=True)
+        prev_version = get_rclone_version()
+        try:
+            proc = subprocess.run(
+                [str(temp_bin), "version"], capture_output=True, text=True, timeout=5, check=False
+            )
+            if proc.returncode != 0:
+                return make_response(
+                    jsonify(
+                        {
+                            "error": "verification_failed",
+                            "message": f"Binary verification failed (exit code {proc.returncode}): {proc.stderr}",
+                        }
+                    ),
+                    500,
+                )
+            reported_ver = (
+                proc.stdout.splitlines()[0].strip() if proc.stdout else f"rclone v{target_ver}"
+            )
+        except Exception as exc:
             return make_response(
                 jsonify(
-                    {
-                        "error": "verification_failed",
-                        "message": f"Binary verification failed (exit code {proc.returncode}): {proc.stderr}",
-                    }
+                    {"error": "verification_failed", "message": f"Could not execute binary: {exc}"}
                 ),
                 500,
             )
-        reported_ver = (
-            proc.stdout.splitlines()[0].strip() if proc.stdout else f"rclone v{target_ver}"
-        )
-    except Exception as exc:
-        if temp_bin.exists():
-            temp_bin.unlink(missing_ok=True)
-        return make_response(
-            jsonify(
-                {"error": "verification_failed", "message": f"Could not execute binary: {exc}"}
-            ),
-            500,
-        )
 
-    try:
-        if target_bin.exists():
-            target_bin.unlink(missing_ok=True)
-        temp_bin.replace(target_bin)
         try:
-            target_bin.chmod(0o755)
-        except Exception:
-            pass
-    except Exception as exc:
-        return make_response(
-            jsonify(
-                {"error": "install_failed", "message": f"Failed replacing rclone binary: {exc}"}
-            ),
-            500,
+            temp_bin.replace(target_bin)
+            try:
+                target_bin.chmod(0o755)
+            except Exception:
+                pass
+        except Exception as exc:
+            return make_response(
+                jsonify(
+                    {"error": "install_failed", "message": f"Failed replacing rclone binary: {exc}"}
+                ),
+                500,
+            )
+
+        _CACHED_RCLONE_VERSION = reported_ver
+        _CACHED_RCLONE_VERSION_TS = time.monotonic()
+
+        logger.info(
+            "rclone_upgrade_successful", previous_version=prev_version, new_version=reported_ver
         )
-
-    _CACHED_RCLONE_VERSION = reported_ver
-    _CACHED_RCLONE_VERSION_TS = time.monotonic()
-
-    logger.info(
-        "rclone_upgrade_successful", previous_version=prev_version, new_version=reported_ver
-    )
-    return jsonify(
-        {
-            "status": "ok",
-            "message": f"RClone aggiornato con successo a {reported_ver}",
-            "version": reported_ver,
-            "previous_version": prev_version,
-        }
-    )
+        return jsonify(
+            {
+                "status": "ok",
+                "message": f"RClone aggiornato con successo a {reported_ver}",
+                "version": reported_ver,
+                "previous_version": prev_version,
+            }
+        )
+    finally:
+        if zip_tmp is not None:
+            zip_tmp.unlink(missing_ok=True)
+        if temp_bin is not None:
+            temp_bin.unlink(missing_ok=True)
+        _RCLONE_UPGRADE_LOCK.release()
 
 
 @proxy_api.route("/tls/renew", methods=["POST"])

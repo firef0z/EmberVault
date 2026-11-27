@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-MIN_COMPATIBLE_PROXY_VERSION: str = "1.0.0"
+MIN_COMPATIBLE_PROXY_VERSION: str = "1.0.1"
 
 
 def parse_semver(v_str: str | None) -> tuple[int, int, int]:

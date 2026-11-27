@@ -17,10 +17,18 @@ class OrchestratorPortalClient:
         base_url: str,
         timeout_seconds: int = 15,
         connect_timeout: float = 4.0,
+        internal_api_token: str | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self.connect_timeout = connect_timeout
+        self.internal_api_token = (internal_api_token or "").strip()
+
+    def _get_headers(self) -> dict[str, str]:
+        headers = {"Accept": "application/json"}
+        if self.internal_api_token:
+            headers["Authorization"] = f"Bearer {self.internal_api_token}"
+        return headers
 
     def _timeout(self, read_timeout: float | None = None) -> tuple[float, float]:
         """Return (connect_timeout, read_timeout) tuple for fast socket-level failure."""
@@ -36,6 +44,7 @@ class OrchestratorPortalClient:
             resp = requests.post(
                 url,
                 json={"token": token, "username": username, "password": password},
+                headers=self._get_headers(),
                 timeout=self._timeout(),
             )
             try:
@@ -60,6 +69,7 @@ class OrchestratorPortalClient:
             resp = requests.post(
                 url,
                 json={"token": token, "subpath": subpath},
+                headers=self._get_headers(),
                 timeout=self._timeout(),
             )
             try:
@@ -88,6 +98,7 @@ class OrchestratorPortalClient:
         return requests.post(
             url,
             json={"token": token, "subpath": subpath, "items": items or []},
+            headers=self._get_headers(),
             stream=True,
             timeout=self._timeout(read_timeout=float(self.timeout_seconds * 4)),
         )
@@ -96,7 +107,11 @@ class OrchestratorPortalClient:
         """Retrieve public portal branding from orchestrator."""
         url = f"{self.base_url}/internal/v1/public-shares/branding"
         try:
-            resp = requests.get(url, timeout=self._timeout(read_timeout=3.0))
+            resp = requests.get(
+                url,
+                headers=self._get_headers(),
+                timeout=self._timeout(read_timeout=3.0),
+            )
             if resp.status_code == 200:
                 data = resp.json()
                 if isinstance(data, dict):

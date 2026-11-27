@@ -389,7 +389,7 @@ def create_backup_archive(
         "version": 1,
         "format": "embervault_backup",
         "created_at": datetime.now(UTC).isoformat(),
-        "embervault_version": "1.0.0",
+        "embervault_version": "1.0.1",
         "includes": {
             "audit_logs": include_audit,
             "execution_history": include_history,
@@ -800,38 +800,49 @@ def restore_backup_archive(
     session.flush()
 
     # 7. Restore Audit Logs (if requested)
+    def _parse_dt(v: str | None) -> datetime | None:
+        if not v:
+            return None
+        try:
+            return datetime.fromisoformat(v)
+        except Exception:
+            return None
+
+    def _norm_ts(dt: datetime | None) -> datetime | None:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=UTC)
+        return dt.astimezone(UTC)
+
     if restore_audit and "audit_logs" in entities:
         audit_logs = entities.get("audit_logs", [])
+        existing_audit_keys: set[tuple[datetime, str, str | None]] = set()
+        for ex_ts, ex_action, ex_entity_id in session.execute(
+            select(AuditLog.ts, AuditLog.action, AuditLog.entity_id)
+        ).all():
+            norm_ex_ts = _norm_ts(ex_ts)
+            if norm_ex_ts is not None:
+                existing_audit_keys.add((norm_ex_ts, ex_action, ex_entity_id))
+
         for a_item in audit_logs:
-            ts_val = None
-            if a_item.get("ts"):
-                try:
-                    ts_val = datetime.fromisoformat(a_item["ts"])
-                except Exception:
-                    ts_val = None
+            ts_val = _parse_dt(a_item.get("ts"))
             actor_uuid = None
             if a_item.get("actor_user_id"):
-                try:
+                with contextlib.suppress(Exception):
                     actor_uuid = UUID(a_item["actor_user_id"])
-                except Exception:
-                    actor_uuid = None
 
             action_name = a_item.get("action", "system.unknown")
             entity_type_val = a_item.get("entity_type", "system")
             entity_id_val = a_item.get("entity_id")
 
-            # Deduplicate audit log if already present
-            if ts_val:
-                existing_log = session.scalar(
-                    select(AuditLog).where(
-                        AuditLog.ts == ts_val,
-                        AuditLog.action == action_name,
-                        AuditLog.entity_id == entity_id_val,
-                    )
-                )
-                if existing_log:
+            norm_ts = _norm_ts(ts_val)
+            if norm_ts is not None:
+                audit_key = (norm_ts, action_name, entity_id_val)
+                if audit_key in existing_audit_keys:
                     restored_stats["audit_logs"] += 1
                     continue
+                existing_audit_keys.add(audit_key)
 
             session.add(
                 AuditLog(
@@ -849,9 +860,16 @@ def restore_backup_archive(
     # 8. Restore Execution History (if requested)
     if restore_history and "execution_history" in entities:
         runs_data = entities.get("execution_history", [])
+        jobs_by_name = {j.name: j for j in session.scalars(select(Job)).all()}
+        fallback_proxy = next(iter(proxies_by_name.values()), None) or session.scalar(select(Proxy))
+
+        prepared_runs: list[tuple[dict[str, Any], Job, UUID]] = []
+        candidate_run_ids: list[UUID] = []
+        candidate_task_ids: list[UUID] = []
+
         for r_item in runs_data:
             j_name = r_item.get("job_name")
-            target_job = session.scalar(select(Job).where(Job.name == j_name)) if j_name else None
+            target_job = jobs_by_name.get(j_name) if j_name else None
             if not target_job:
                 continue
 
@@ -859,24 +877,47 @@ def restore_backup_archive(
             if r_item.get("id"):
                 with contextlib.suppress(Exception):
                     run_id = UUID(r_item["id"])
+            prepared_runs.append((r_item, target_job, run_id))
+            candidate_run_ids.append(run_id)
 
-            # Parse datetimes
-            def parse_dt(v: str | None) -> datetime | None:
-                if not v:
-                    return None
-                try:
-                    return datetime.fromisoformat(v)
-                except Exception:
-                    return None
+            for t_item in r_item.get("tasks", []):
+                t_id = uuid4()
+                if t_item.get("id"):
+                    with contextlib.suppress(Exception):
+                        t_id = UUID(t_item["id"])
+                t_item["_resolved_id"] = t_id
+                candidate_task_ids.append(t_id)
 
+        def _chunked(items: list[UUID], size: int = 500) -> list[list[UUID]]:
+            return [items[i : i + size] for i in range(0, len(items), size)]
+
+        existing_runs: dict[UUID, JobRun] = {}
+        existing_hooks: dict[tuple[UUID, str], JobRunHook] = {}
+        for chunk in _chunked(candidate_run_ids):
+            for jr in session.scalars(select(JobRun).where(JobRun.id.in_(chunk))).all():
+                existing_runs[jr.id] = jr
+            for hk in session.scalars(select(JobRunHook).where(JobRunHook.run_id.in_(chunk))).all():
+                existing_hooks[(hk.run_id, hk.hook_type)] = hk
+
+        existing_tasks: dict[UUID, Task] = {}
+        existing_assignments: dict[tuple[UUID, int], TaskAssignment] = {}
+        for chunk in _chunked(candidate_task_ids):
+            for tk in session.scalars(select(Task).where(Task.id.in_(chunk))).all():
+                existing_tasks[tk.id] = tk
+            for asgn in session.scalars(
+                select(TaskAssignment).where(TaskAssignment.task_id.in_(chunk))
+            ).all():
+                existing_assignments[(asgn.task_id, asgn.attempt_no)] = asgn
+
+        run_entities: list[tuple[dict[str, Any], JobRun]] = []
+        for r_item, target_job, run_id in prepared_runs:
             raw_status = r_item.get("status", "succeeded")
             # Sanitize active statuses: a restored historic run cannot be currently active
             if raw_status in ("running", "queued", "planning", "awaiting_confirmation"):
-                # If tasks had errors, mark partially_failed/failed, otherwise cancelled
                 run_status = "cancelled"
                 finished_at_val = (
-                    parse_dt(r_item.get("finished_at"))
-                    or parse_dt(r_item.get("started_at"))
+                    _parse_dt(r_item.get("finished_at"))
+                    or _parse_dt(r_item.get("started_at"))
                     or datetime.now(UTC)
                 )
                 error_msg = (
@@ -885,19 +926,19 @@ def restore_backup_archive(
                 )
             else:
                 run_status = raw_status
-                finished_at_val = parse_dt(r_item.get("finished_at"))
+                finished_at_val = _parse_dt(r_item.get("finished_at"))
                 error_msg = r_item.get("error_message")
 
-            existing_run = session.get(JobRun, run_id)
+            existing_run = existing_runs.get(run_id)
             if existing_run:
                 existing_run.job_id = target_job.id
                 existing_run.trigger = r_item.get("trigger", existing_run.trigger)
                 existing_run.status = run_status
                 existing_run.scheduled_for = (
-                    parse_dt(r_item.get("scheduled_for")) or existing_run.scheduled_for
+                    _parse_dt(r_item.get("scheduled_for")) or existing_run.scheduled_for
                 )
                 existing_run.started_at = (
-                    parse_dt(r_item.get("started_at")) or existing_run.started_at
+                    _parse_dt(r_item.get("started_at")) or existing_run.started_at
                 )
                 existing_run.finished_at = finished_at_val or existing_run.finished_at
                 existing_run.job_snapshot = r_item.get("job_snapshot") or existing_run.job_snapshot
@@ -921,13 +962,13 @@ def restore_backup_archive(
                 existing_run.error_message = error_msg or existing_run.error_message
                 run_entity = existing_run
             else:
-                new_run = JobRun(
+                run_entity = JobRun(
                     id=run_id,
                     job_id=target_job.id,
                     trigger=r_item.get("trigger", "manual"),
                     status=run_status,
-                    scheduled_for=parse_dt(r_item.get("scheduled_for")),
-                    started_at=parse_dt(r_item.get("started_at")),
+                    scheduled_for=_parse_dt(r_item.get("scheduled_for")),
+                    started_at=_parse_dt(r_item.get("started_at")),
                     finished_at=finished_at_val,
                     job_snapshot=r_item.get("job_snapshot") or {},
                     planned_task_count=int(r_item.get("planned_task_count", 0)),
@@ -939,28 +980,30 @@ def restore_backup_archive(
                     error_code=r_item.get("error_code"),
                     error_message=error_msg,
                 )
-                session.add(new_run)
-                run_entity = new_run
+                session.add(run_entity)
+                existing_runs[run_id] = run_entity
+            run_entities.append((r_item, run_entity))
+
+        if run_entities:
             session.flush()
 
-            # Tasks and assignments
+        tasks_by_run_id: dict[UUID, list[Task]] = {}
+        tasks_with_assignments: list[tuple[UUID, dict[str, Any]]] = []
+        for r_item, run_entity in run_entities:
+            run_id = run_entity.id
             for t_item in r_item.get("tasks", []):
-                t_id = uuid4()
-                if t_item.get("id"):
-                    with contextlib.suppress(Exception):
-                        t_id = UUID(t_item["id"])
-
+                t_id = t_item.pop("_resolved_id", None) or uuid4()
                 t_raw_status = t_item.get("status", "succeeded")
                 t_status = (
                     "cancelled"
                     if t_raw_status in ("pending", "ready", "assigned", "running", "retry_wait")
                     else t_raw_status
                 )
-                t_finished = parse_dt(t_item.get("finished_at")) or (
+                t_finished = _parse_dt(t_item.get("finished_at")) or (
                     datetime.now(UTC) if t_status == "cancelled" else None
                 )
 
-                existing_t = session.get(Task, t_id)
+                existing_t = existing_tasks.get(t_id)
                 if existing_t:
                     existing_t.status = t_status
                     existing_t.attempt_count = int(
@@ -969,10 +1012,11 @@ def restore_backup_archive(
                     existing_t.max_attempts = int(
                         t_item.get("max_attempts", existing_t.max_attempts)
                     )
-                    existing_t.ready_at = parse_dt(t_item.get("ready_at")) or existing_t.ready_at
+                    existing_t.ready_at = _parse_dt(t_item.get("ready_at")) or existing_t.ready_at
                     existing_t.finished_at = t_finished or existing_t.finished_at
+                    task_entity = existing_t
                 else:
-                    new_t = Task(
+                    task_entity = Task(
                         id=t_id,
                         run_id=run_id,
                         kind=t_item.get("kind", "transfer"),
@@ -982,17 +1026,52 @@ def restore_backup_archive(
                         status=t_status,
                         attempt_count=int(t_item.get("attempt_count", 1)),
                         max_attempts=int(t_item.get("max_attempts", 3)),
-                        ready_at=parse_dt(t_item.get("ready_at")),
+                        ready_at=_parse_dt(t_item.get("ready_at")),
                         finished_at=t_finished,
                     )
-                    session.add(new_t)
-                    session.flush()
+                    session.add(task_entity)
+                    existing_tasks[t_id] = task_entity
+                tasks_by_run_id.setdefault(run_id, []).append(task_entity)
+                if t_item.get("assignments"):
+                    tasks_with_assignments.append((t_id, t_item))
 
+            for h_item in r_item.get("hooks", []):
+                h_type = h_item.get("hook_type", "post_run")
+                existing_h = existing_hooks.get((run_id, h_type))
+                if existing_h:
+                    existing_h.status = h_item.get("status", existing_h.status)
+                    existing_h.duration_ms = float(
+                        h_item.get("duration_ms", existing_h.duration_ms)
+                    )
+                    existing_h.output = h_item.get("output", existing_h.output)
+                    if h_item.get("exit_code") is not None:
+                        existing_h.exit_code = int(h_item["exit_code"])
+                else:
+                    new_h = JobRunHook(
+                        id=uuid4(),
+                        run_id=run_id,
+                        hook_type=h_type,
+                        script_hash=h_item.get("script_hash", ""),
+                        status=h_item.get("status", "succeeded"),
+                        exit_code=int(h_item["exit_code"])
+                        if h_item.get("exit_code") is not None
+                        else None,
+                        duration_ms=float(h_item.get("duration_ms", 0.0)),
+                        output=h_item.get("output", ""),
+                        executed_at=_parse_dt(
+                            h_item.get("executed_at") or h_item.get("created_at")
+                        )
+                        or datetime.now(UTC),
+                    )
+                    session.add(new_h)
+                    existing_hooks[(run_id, h_type)] = new_h
+
+        if tasks_with_assignments:
+            session.flush()
+            for t_id, t_item in tasks_with_assignments:
                 for asgn_item in t_item.get("assignments", []):
                     proxy_name = asgn_item.get("proxy_name")
-                    prx = proxies_by_name.get(proxy_name) if proxy_name else None
-                    if not prx:
-                        prx = session.scalar(select(Proxy))
+                    prx = (proxies_by_name.get(proxy_name) if proxy_name else None) or fallback_proxy
                     if not prx:
                         continue
 
@@ -1003,16 +1082,11 @@ def restore_backup_archive(
                         if asgn_raw_status in ("assigned", "dispatched", "running")
                         else asgn_raw_status
                     )
-                    asgn_finished = parse_dt(asgn_item.get("finished_at")) or (
+                    asgn_finished = _parse_dt(asgn_item.get("finished_at")) or (
                         datetime.now(UTC) if asgn_status == "cancelled" else None
                     )
 
-                    existing_asgn = session.scalar(
-                        select(TaskAssignment).where(
-                            TaskAssignment.task_id == t_id,
-                            TaskAssignment.attempt_no == asgn_attempt,
-                        )
-                    )
+                    existing_asgn = existing_assignments.get((t_id, asgn_attempt))
                     if existing_asgn:
                         existing_asgn.status = asgn_status
                         existing_asgn.finished_at = asgn_finished or existing_asgn.finished_at
@@ -1035,8 +1109,9 @@ def restore_backup_archive(
                             attempt_no=asgn_attempt,
                             proxy_id=prx.id,
                             status=asgn_status,
-                            assigned_at=parse_dt(asgn_item.get("assigned_at")) or datetime.now(UTC),
-                            started_at=parse_dt(asgn_item.get("started_at")),
+                            assigned_at=_parse_dt(asgn_item.get("assigned_at"))
+                            or datetime.now(UTC),
+                            started_at=_parse_dt(asgn_item.get("started_at")),
                             finished_at=asgn_finished,
                             exit_code=asgn_item.get("exit_code", 0),
                             error_class=asgn_item.get("error_class"),
@@ -1047,66 +1122,32 @@ def restore_backup_archive(
                             duration_ms=int(asgn_item.get("duration_ms", 0)),
                         )
                         session.add(new_asgn)
+                        existing_assignments[(t_id, asgn_attempt)] = new_asgn
 
-            for h_item in r_item.get("hooks", []):
-                h_type = h_item.get("hook_type", "post_run")
-                existing_h = session.scalar(
-                    select(JobRunHook).where(
-                        JobRunHook.run_id == run_id,
-                        JobRunHook.hook_type == h_type,
-                    )
-                )
-                if existing_h:
-                    existing_h.status = h_item.get("status", existing_h.status)
-                    existing_h.duration_ms = float(
-                        h_item.get("duration_ms", existing_h.duration_ms)
-                    )
-                    existing_h.output = h_item.get("output", existing_h.output)
-                    if h_item.get("exit_code") is not None:
-                        existing_h.exit_code = int(h_item["exit_code"])
-                else:
-                    session.add(
-                        JobRunHook(
-                            id=uuid4(),
-                            run_id=run_id,
-                            hook_type=h_type,
-                            script_hash=h_item.get("script_hash", ""),
-                            status=h_item.get("status", "succeeded"),
-                            exit_code=int(h_item["exit_code"])
-                            if h_item.get("exit_code") is not None
-                            else None,
-                            duration_ms=float(h_item.get("duration_ms", 0.0)),
-                            output=h_item.get("output", ""),
-                            executed_at=parse_dt(
-                                h_item.get("executed_at") or h_item.get("created_at")
-                            )
-                            or datetime.now(UTC),
-                        )
-                    )
-
-            # Reconcile final run status based on restored tasks to ensure accuracy and terminal state
-            if run_entity.tasks:
-                all_tasks = run_entity.tasks
+        # Reconcile final run status in-memory based on restored tasks
+        for _, run_entity in run_entities:
+            all_tasks = tasks_by_run_id.get(run_entity.id)
+            if all_tasks:
                 tot_t = len(all_tasks)
                 succ_t = sum(1 for t in all_tasks if t.status == "succeeded")
                 fail_t = sum(1 for t in all_tasks if t.status == "failed")
                 canc_t = sum(1 for t in all_tasks if t.status == "cancelled")
                 run_entity.tasks_succeeded = succ_t
                 run_entity.tasks_failed = fail_t
-                if tot_t > 0:
-                    if fail_t == tot_t:
-                        run_entity.status = "failed"
-                    elif canc_t == tot_t:
-                        run_entity.status = "cancelled"
-                    elif fail_t > 0 or canc_t > 0:
-                        run_entity.status = "partially_failed"
-                    elif succ_t == tot_t:
-                        run_entity.status = "succeeded"
-                    if not run_entity.finished_at:
-                        run_entity.finished_at = datetime.now(UTC)
-
-            session.flush()
+                if fail_t == tot_t:
+                    run_entity.status = "failed"
+                elif canc_t == tot_t:
+                    run_entity.status = "cancelled"
+                elif fail_t > 0 or canc_t > 0:
+                    run_entity.status = "partially_failed"
+                elif succ_t == tot_t:
+                    run_entity.status = "succeeded"
+                if not run_entity.finished_at:
+                    run_entity.finished_at = datetime.now(UTC)
             restored_stats["execution_history"] += 1
+
+        if run_entities:
+            session.flush()
 
     # Record restoration audit log
     session.add(

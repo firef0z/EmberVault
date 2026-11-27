@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-
 import pytest
 
 from embervault_common.hooks.executor import HookExecutor
@@ -31,11 +29,11 @@ def test_hook_executor_empty_script_skipped() -> None:
     assert "Nessuno script fornito" in res.output
 
 
-def test_hook_executor_sanitized_environment() -> None:
+def test_hook_executor_sanitized_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     executor = HookExecutor()
     # Inject sensitive env var in current ambient process
-    os.environ["DATABASE_URL"] = "postgresql://user:super_secret@localhost/db"
-    os.environ["EMBERVAULT_MASTER_KEY"] = "super_secret_master_key_12345678"
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:super_secret@localhost/db")
+    monkeypatch.setenv("EMBERVAULT_MASTER_KEY", "super_secret_master_key_12345678")
 
     context = {
         "EMBERVAULT_JOB_NAME": "test-job",
@@ -147,3 +145,18 @@ def test_hook_executor_remote_delegation(monkeypatch: pytest.MonkeyPatch) -> Non
     assert res.output == "remote success"
     assert res.duration_ms == 15.2
     assert res.script_hash == "testhash"
+
+
+def test_hook_runner_app_fails_closed_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hook runner sidecar must reject /execute with 503 when no auth token is configured outside TESTING."""
+    from embervault_common.hooks.runner_service import create_hook_runner_app
+
+    monkeypatch.delenv("EMBERVAULT_INTERNAL_API_TOKEN", raising=False)
+    monkeypatch.delenv("EMBERVAULT_INTERNAL_API_TOKEN_FILE", raising=False)
+    app = create_hook_runner_app(auth_token=None)
+    app.config["TESTING"] = False
+    client = app.test_client()
+
+    resp = client.post("/execute", json={"script": "echo blocked"})
+    assert resp.status_code == 503
+    assert "not configured" in resp.get_json()["error"].lower()

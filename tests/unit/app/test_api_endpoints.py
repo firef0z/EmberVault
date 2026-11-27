@@ -325,7 +325,7 @@ def test_proxy_retrust_endpoints(test_setup: MakeClientFn, monkeypatch: pytest.M
         status="ok",
         cert_fingerprint_sha256=new_fp,
         latency_ms=12.0,
-        proxy_version="1.0.0",
+        proxy_version="1.0.1",
         rclone_version="rclone v1.65",
     )
     monkeypatch.setattr("embervault_app.blueprints.api.get_orchestrator", lambda: mock_orch)

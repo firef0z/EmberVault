@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import os
+import secrets
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from embervault_common.observability import get_logger
 from embervault_common.security.passwords import hash_password
+from embervault_common.security.tokens import resolve_env_or_file
 from embervault_db.models.auth import Permission, Role, User
+
+logger = get_logger("embervault_db.seed")
 
 DEFAULT_PERMISSIONS: dict[str, dict[str, str]] = {
     # Categoria: Job
@@ -403,22 +408,26 @@ def seed_initial_data(session: Session) -> None:
             r.is_system = True
             existing_roles[new_name] = r
 
+    newly_created_roles: set[str] = set()
     for name, meta in DEFAULT_ROLES.items():
         if name not in existing_roles:
             role = Role(name=name, description=meta["description"], is_system=True)
             session.add(role)
             existing_roles[name] = role
+            newly_created_roles.add(name)
         else:
             existing_roles[name].is_system = True
             existing_roles[name].description = meta["description"]
 
     session.flush()
 
-    # 3. Associate Permissions to Roles
+    # 3. Associate Permissions to Roles (seed on creation/empty; never overwrite custom RBAC or enforce_2fa)
     for role_name, perm_codes in ROLE_PERMISSION_MAPPING.items():
         role = existing_roles.get(role_name)
-        if role:
+        if role and (role_name in newly_created_roles or not role.permissions):
             desired_perms = [existing_perms[code] for code in perm_codes if code in existing_perms]
+            if role.enforce_2fa and "auth.enforce_2fa" in existing_perms:
+                desired_perms.append(existing_perms["auth.enforce_2fa"])
             role.permissions = desired_perms
 
     session.flush()
@@ -427,11 +436,33 @@ def seed_initial_data(session: Session) -> None:
     admin_user = session.scalar(select(User).where(User.username == "admin"))
     admin_role = existing_roles.get("Administrator") or existing_roles.get("admin")
     if admin_user is None and admin_role is not None:
-        initial_password = os.environ.get("EMBERVAULT_INITIAL_ADMIN_PASSWORD")
-        must_change = False
+        initial_password = resolve_env_or_file(
+            "EMBERVAULT_INITIAL_ADMIN_PASSWORD",
+            "EMBERVAULT_INITIAL_ADMIN_PASSWORD_FILE",
+        )
+        env = os.environ.get("EMBERVAULT_ENV", "dev").strip().lower()
+        force_change = os.environ.get("EMBERVAULT_INITIAL_ADMIN_FORCE_CHANGE", "").strip().lower() in (
+            "true",
+            "1",
+            "yes",
+        )
+        must_change = force_change
         if not initial_password:
-            initial_password = "admin"
-            must_change = True
+            if env in ("prod", "production"):
+                initial_password = secrets.token_urlsafe(16)
+                must_change = True
+                logger.warning(
+                    "generated_random_bootstrap_admin_password",
+                    username="admin",
+                    message="EMBERVAULT_INITIAL_ADMIN_PASSWORD was not set in production; generated a one-time bootstrap password.",
+                )
+                print(
+                    f"[BOOTSTRAP] Generated initial password for 'admin': {initial_password}",
+                    flush=True,
+                )
+            else:
+                initial_password = "admin"
+                must_change = True
 
         hashed = hash_password(initial_password)
         admin = User(
@@ -460,11 +491,8 @@ def seed_initial_data(session: Session) -> None:
 def seed_demo_data(session: Session) -> None:
     """Idempotently seed demo user, remotes, proxies, and backup job for Demo Mode."""
     from uuid import uuid4
-    from embervault_common.security.crypto import (
-        KeyRing,
-        get_default_key_ring,
-        set_default_key_ring,
-    )
+    from embervault_common.config import is_demo_mode
+    from embervault_common.security.crypto import get_default_key_ring
     from embervault_db.models.base import utc_now
     from embervault_db.models.proxy import Proxy, ProxyStatus
     from embervault_db.models.remotes import Job, RcloneRemote
@@ -477,6 +505,10 @@ def seed_demo_data(session: Session) -> None:
         ring = get_default_key_ring()
         ring.get_primary_key()
     except Exception:
+        if not is_demo_mode():
+            raise RuntimeError(
+                "No encryption key configured in KeyRing outside Demo Mode."
+            )
         ring = get_default_key_ring()
         ring.add_key("v1", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", is_primary=True)
 
@@ -539,7 +571,7 @@ def seed_demo_data(session: Session) -> None:
                 "demo-proxy-token-32-chars-minimum-01", p1_id
             ),
             max_concurrent_tasks=2,
-            proxy_version="1.0.0",
+            proxy_version="1.0.1",
             rclone_version="v1.66.0",
         )
         session.add(p1)
@@ -566,7 +598,7 @@ def seed_demo_data(session: Session) -> None:
                 "demo-proxy-token-32-chars-minimum-02", p2_id
             ),
             max_concurrent_tasks=2,
-            proxy_version="1.0.0",
+            proxy_version="1.0.1",
             rclone_version="v1.66.0",
         )
         session.add(p2)

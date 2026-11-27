@@ -1,6 +1,6 @@
 [project]
 name = "embervault-orchestrator"
-version = "1.0.0"
+version = "1.0.1"
 description = "EmberVault scheduler, planner, and task orchestrator"
 readme = "README.md"
 requires-python = ">=3.12"

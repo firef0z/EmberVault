@@ -258,9 +258,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // Listen for realtime status events to automatically reflect state changes (e.g. untrusted after cert renewal)
+  let reloadScheduled = false;
   window.addEventListener('embervault:realtime_status', (e) => {
     const data = e.detail;
-    if (!data || !Array.isArray(data.proxies)) return;
+    if (!data || !Array.isArray(data.proxies) || reloadScheduled) return;
 
     // Do not reload while user is interacting with an open modal
     if (document.querySelector('.modal-backdrop.active')) return;
@@ -268,15 +269,22 @@ document.addEventListener('DOMContentLoaded', () => {
     let needsReload = false;
     data.proxies.forEach((p) => {
       const badge = document.getElementById(`badge-proxy-${p.name}`);
-      if (badge) {
-        const expectedState = p.state || 'offline';
-        if (!badge.classList.contains(`badge-${expectedState}`)) {
+      if (!badge) return;
+
+      const expectedState = p.state || 'offline';
+      const currentState = badge.dataset.proxyState || '';
+      if (currentState) {
+        const isUnknownOfflineEquivalent = currentState === 'unknown' && expectedState === 'offline';
+        if (currentState !== expectedState && !isUnknownOfflineEquivalent) {
           needsReload = true;
         }
+      } else if (!badge.classList.contains(`badge-${expectedState}`)) {
+        needsReload = true;
       }
     });
 
     if (needsReload) {
+      reloadScheduled = true;
       window.location.reload();
     }
   });

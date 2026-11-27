@@ -692,9 +692,9 @@ CONFIG_REGISTRY: tuple[ConfigKey, ...] = (
         env_var="EMBERVAULT_MIN_PROXY_VERSION",
         service="orchestrator",
         type_name="str",
-        default="1.0.0",
+        default="1.0.1",
         description="Versione semver minima richiesta per il container Proxy per essere considerato compatibile.",
-        example="1.0.0",
+        example="1.0.1",
         overridable_from_gui=True,
     ),
     ConfigKey(

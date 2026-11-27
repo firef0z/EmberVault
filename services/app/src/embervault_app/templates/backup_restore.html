@@ -386,6 +386,22 @@ document.addEventListener("DOMContentLoaded", function () {
     globalAlert.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
+  async function parseJsonResponse(resp) {
+    const rawText = await resp.text();
+    try {
+      return JSON.parse(rawText);
+    } catch (_) {
+      if (resp.status === 413) {
+        throw new Error("HTTP 413: File troppo grande per il proxy o il server web.");
+      }
+      if (resp.status === 502 || resp.status === 504) {
+        throw new Error(`HTTP ${resp.status}: Timeout o errore gateway del reverse proxy durante l'operazione.`);
+      }
+      const statusLabel = `HTTP ${resp.status}${resp.statusText ? " " + resp.statusText : ""}`.trim();
+      throw new Error(`${statusLabel}: Risposta non valida (non JSON) ricevuta dal server.`);
+    }
+  }
+
   // Preset Cron buttons
   document.querySelectorAll(".btn-cron-preset").forEach(btn => {
     btn.addEventListener("click", function () {
@@ -470,7 +486,7 @@ document.addEventListener("DOMContentLoaded", function () {
           })
         });
 
-        const data = await resp.json();
+        const data = await parseJsonResponse(resp);
         if (!resp.ok || data.status !== "ok") {
           throw new Error(data.message || {{ _('err_exporting_backup') | tojson }});
         }
@@ -548,6 +564,7 @@ document.addEventListener("DOMContentLoaded", function () {
         subtext: {{ _('backup_confirm_restore_subtext') | tojson }},
         confirmText: {{ _('backup_confirm_restore_btn') | tojson }},
         confirmClass: "btn-danger",
+        loadingText: {{ _('backup_decrypting_restoring_ellipsis') | tojson }},
         onConfirm: async () => {
           const label = document.getElementById("btn-restore-label");
           btnRestore.disabled = true;
@@ -569,7 +586,7 @@ document.addEventListener("DOMContentLoaded", function () {
               body: formData
             });
 
-            const data = await resp.json();
+            const data = await parseJsonResponse(resp);
             if (!resp.ok || data.status !== "ok") {
               throw new Error(data.message || {{ _('err_restoring_backup') | tojson }});
             }
@@ -581,8 +598,8 @@ document.addEventListener("DOMContentLoaded", function () {
               .replace('{jobs}', s.jobs || 0)
               .replace('{settings}', s.settings || 0)
               .replace('{channels}', s.notification_channels || 0)
-              .replace('{audit}', s.audit_logs || 0)
-              .replace('{history}', s.execution_history || 0);
+              .replace('{audit_logs}', s.audit_logs || 0)
+              .replace('{runs}', s.execution_history || 0);
             showAlert(successMsg, "success");
             showToast({{ _('backup_restore_completed_toast') | tojson }}, "success");
 
@@ -634,7 +651,7 @@ document.addEventListener("DOMContentLoaded", function () {
           })
         });
 
-        const data = await resp.json();
+        const data = await parseJsonResponse(resp);
         if (!resp.ok || data.status !== "ok") {
           throw new Error(data.message || {{ _('err_saving_config') | tojson }});
         }
@@ -662,7 +679,7 @@ document.addEventListener("DOMContentLoaded", function () {
           }
         });
 
-        const data = await resp.json();
+        const data = await parseJsonResponse(resp);
         if (!resp.ok || data.status !== "ok") {
           throw new Error(data.message || {{ _('err_running_backup') | tojson }});
         }

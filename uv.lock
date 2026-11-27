@@ -634,7 +634,7 @@ wheels = [
 
 [[package]]
 name = "embervault-app"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "services/app" }
 dependencies = [
     { name = "apscheduler" },
@@ -661,7 +661,7 @@ requires-dist = [
 
 [[package]]
 name = "embervault-common"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "packages/embervault-common" }
 dependencies = [
     { name = "apprise" },
@@ -692,7 +692,7 @@ requires-dist = [
 
 [[package]]
 name = "embervault-db"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "packages/embervault-db" }
 dependencies = [
     { name = "alembic" },
@@ -713,7 +713,7 @@ requires-dist = [
 
 [[package]]
 name = "embervault-orchestrator"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "services/orchestrator" }
 dependencies = [
     { name = "apscheduler" },
@@ -738,7 +738,7 @@ requires-dist = [
 
 [[package]]
 name = "embervault-portal"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "services/portal" }
 dependencies = [
     { name = "flask" },
@@ -755,7 +755,7 @@ requires-dist = [
 
 [[package]]
 name = "embervault-proxy"
-version = "1.0.0"
+version = "1.0.1"
 source = { editable = "services/proxy" }
 dependencies = [
     { name = "embervault-common" },
@@ -772,7 +772,7 @@ requires-dist = [
 
 [[package]]
 name = "embervault-workspace"
-version = "1.0.0"
+version = "1.0.1"
 source = { virtual = "." }
 dependencies = [
     { name = "embervault-app" },

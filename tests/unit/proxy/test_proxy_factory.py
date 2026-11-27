@@ -30,6 +30,6 @@ def test_proxy_endpoints() -> None:
     res = client.get("/metrics", headers={"Authorization": f"Bearer {'x' * 32}"})
     assert res.status_code == 200
     assert (
-        b'embervault_service_info{milestone="M9",service="proxy",version="1.0.0"}' in res.data
-        or b'embervault_service_info{service="proxy",version="1.0.0",milestone="M9"}' in res.data
+        b'embervault_service_info{milestone="M9",service="proxy",version="1.0.1"}' in res.data
+        or b'embervault_service_info{service="proxy",version="1.0.1",milestone="M9"}' in res.data
     )

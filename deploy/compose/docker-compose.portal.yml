@@ -13,11 +13,29 @@ services:
       - "${PORTAL_PORT:-8083}:8083"
     environment:
       EMBERVAULT_ORCHESTRATOR_URL: "${EMBERVAULT_ORCHESTRATOR_URL:-http://localhost:8081}"
-      PORTAL_SECRET_KEY: "${PORTAL_SECRET_KEY:-portal_secret_key_change_in_production}"
+      PORTAL_SECRET_KEY: "${PORTAL_SECRET_KEY:?PORTAL_SECRET_KEY is required}"
+      EMBERVAULT_INTERNAL_API_TOKEN: "${EMBERVAULT_INTERNAL_API_TOKEN:?EMBERVAULT_INTERNAL_API_TOKEN is required}"
       PORTAL_PORT: "8083"
       PORTAL_BIND: "0.0.0.0"
       EMBERVAULT_ENV: "${EMBERVAULT_ENV:-prod}"
       EMBERVAULT_LOG_FORMAT: "${EMBERVAULT_LOG_FORMAT:-console}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD", "python3", "/app/deploy/scripts/healthcheck.py", "--service", "portal", "--port", "8083"]
       interval: 10s

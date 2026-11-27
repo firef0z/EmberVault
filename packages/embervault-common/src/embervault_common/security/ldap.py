@@ -12,6 +12,7 @@ Features:
 
 from __future__ import annotations
 
+import contextlib
 import re
 import ssl
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import structlog
-from ldap3 import ALL, ANONYMOUS, SIMPLE, SUBTREE, Connection, Server, Tls
+from ldap3 import ANONYMOUS, NONE, SIMPLE, SUBTREE, Connection, Server, Tls
 from ldap3.core.exceptions import LDAPCommunicationError, LDAPException, LDAPSocketOpenError
 from ldap3.utils.conv import escape_filter_chars
 
@@ -33,7 +34,7 @@ class LdapConfig:
     server_url: str = "ldaps://127.0.0.1:636"
     require_tls: bool = True
     bind_dn: str = ""
-    bind_password: str = ""
+    bind_password: str = field(default="", repr=False)
     base_dn: str = ""
     user_filter: str = "(&(objectClass=person)(|(sAMAccountName={username})(uid={username})))"
     group_attribute: str = "memberOf"
@@ -167,7 +168,7 @@ def _build_server(config: LdapConfig) -> tuple[Server, bool, bool]:
     server = Server(
         config.server_url,
         connect_timeout=config.connect_timeout_s,
-        get_info=ALL,
+        get_info=NONE,
         tls=tls_obj if (is_ldaps or config.require_tls) else None,
     )
     return server, is_ldap, is_ldaps
@@ -183,14 +184,12 @@ def check_ldap_connectivity(
     Returns:
         (success: bool, message: str, details: dict)
     """
-    password_len = len(config.bind_password) if config.bind_password else 0
     clean_bind_dn = config.bind_dn.strip() if config.bind_dn else ""
     details: dict[str, Any] = {
         "server_url": config.server_url,
         "bind_dn": clean_bind_dn or "(anonimo)",
         "bind_auth_method": "SIMPLE" if clean_bind_dn else "ANONYMOUS",
         "bind_password_set": bool(config.bind_password),
-        "bind_password_length": password_len,
         "base_dn": config.base_dn or "(non specificato)",
         "require_tls": config.require_tls,
         "validate_cert": config.validate_cert,
@@ -214,85 +213,92 @@ def check_ldap_connectivity(
             conn_kwargs["password"] = config.bind_password
 
         conn = Connection(**conn_kwargs)
-        conn.open()
-        if conn.closed:
-            return False, "Impossibile aprire la socket verso il server LDAP.", details
+        try:
+            conn.open()
+            if conn.closed:
+                return False, "Impossibile aprire la socket verso il server LDAP.", details
 
-        if is_ldap and config.require_tls and not client_strategy:
-            conn.start_tls()
-            details["start_tls"] = True
+            if is_ldap and config.require_tls and not client_strategy:
+                if not conn.start_tls():
+                    details["start_tls"] = False
+                    return (
+                        False,
+                        "Negoziazione StartTLS LDAP fallita; connessione cifrata richiesta.",
+                        details,
+                    )
+                details["start_tls"] = True
 
-        if clean_bind_dn:
-            logger.info(
-                "ldap_service_account_bind_attempt",
-                server_url=config.server_url,
-                bind_dn=clean_bind_dn,
-                bind_auth_method="SIMPLE",
-                password_len=password_len,
-                require_tls=config.require_tls,
-                validate_cert=config.validate_cert,
-            )
-            if not conn.bind():
-                res_desc = str(conn.result.get("description") or "Credenziali non valide")
-                res_msg = str(conn.result.get("message") or "")
-                last_err = str(conn.last_error or "")
-                ad_diag = parse_ad_diagnostic(res_msg)
-
-                logger.warning(
-                    "ldap_service_account_bind_failed",
+            if clean_bind_dn:
+                logger.info(
+                    "ldap_service_account_bind_attempt",
                     server_url=config.server_url,
                     bind_dn=clean_bind_dn,
                     bind_auth_method="SIMPLE",
-                    password_len=password_len,
-                    description=res_desc,
-                    server_message=res_msg,
-                    last_error=last_err,
-                    ad_diagnostic=ad_diag,
+                    require_tls=config.require_tls,
+                    validate_cert=config.validate_cert,
                 )
+                if not conn.bind():
+                    res_desc = str(conn.result.get("description") or "Credenziali non valide")
+                    res_msg = str(conn.result.get("message") or "")
+                    last_err = str(conn.last_error or "")
+                    ad_diag = parse_ad_diagnostic(res_msg)
 
-                details["bind_status"] = "failed"
-                details["result"] = str(conn.result)
-                details["description"] = res_desc
-                if res_msg:
-                    details["server_message"] = res_msg
-                if ad_diag:
-                    details["ad_diagnostic"] = ad_diag
-                if last_err:
-                    details["last_error"] = last_err
+                    logger.warning(
+                        "ldap_service_account_bind_failed",
+                        server_url=config.server_url,
+                        bind_dn=clean_bind_dn,
+                        bind_auth_method="SIMPLE",
+                        description=res_desc,
+                        server_message=res_msg,
+                        last_error=last_err,
+                        ad_diagnostic=ad_diag,
+                    )
 
-                msg_parts = [f"Bind account di servizio fallito: {res_desc}"]
-                if ad_diag:
-                    msg_parts.append(ad_diag)
-                elif res_msg:
-                    msg_parts.append(f"Dettaglio server: {res_msg}")
+                    details["bind_status"] = "failed"
+                    details["result"] = str(conn.result)
+                    details["description"] = res_desc
+                    if res_msg:
+                        details["server_message"] = res_msg
+                    if ad_diag:
+                        details["ad_diagnostic"] = ad_diag
+                    if last_err:
+                        details["last_error"] = last_err
 
-                return (
-                    False,
-                    " — ".join(msg_parts),
-                    details,
+                    msg_parts = [f"Bind account di servizio fallito: {res_desc}"]
+                    if ad_diag:
+                        msg_parts.append(ad_diag)
+                    elif res_msg:
+                        msg_parts.append(f"Dettaglio server: {res_msg}")
+
+                    return (
+                        False,
+                        " — ".join(msg_parts),
+                        details,
+                    )
+                details["bind_status"] = "ok"
+            else:
+                details["bind_status"] = "anonymous"
+
+            # Test base_dn search if provided
+            if config.base_dn:
+                search_ok = conn.search(
+                    search_base=config.base_dn,
+                    search_filter="(objectClass=*)",
+                    search_scope=SUBTREE,
+                    size_limit=1,
                 )
-            details["bind_status"] = "ok"
-        else:
-            details["bind_status"] = "anonymous"
+                details["base_dn_search"] = search_ok
+                if not search_ok:
+                    return (
+                        True,
+                        "Connessione stabilita con successo, ma la ricerca sul Base DN non ha restituito risultati.",
+                        details,
+                    )
 
-        # Test base_dn search if provided
-        if config.base_dn:
-            search_ok = conn.search(
-                search_base=config.base_dn,
-                search_filter="(objectClass=*)",
-                search_scope=SUBTREE,
-                size_limit=1,
-            )
-            details["base_dn_search"] = search_ok
-            if not search_ok:
-                return (
-                    True,
-                    "Connessione stabilita con successo, ma la ricerca sul Base DN non ha restituito risultati.",
-                    details,
-                )
-
-        conn.unbind()
-        return True, "Connessione LDAP e verifica credenziali eseguite con successo.", details
+            return True, "Connessione LDAP e verifica credenziali eseguite con successo.", details
+        finally:
+            with contextlib.suppress(Exception):
+                conn.unbind()
 
     except (LDAPSocketOpenError, LDAPCommunicationError) as exc:
         details["error"] = str(exc)
@@ -348,63 +354,70 @@ def authenticate_ldap_user(
             search_conn_kwargs["password"] = config.bind_password
 
         search_conn = Connection(**search_conn_kwargs)
-        search_conn.open()
-        if search_conn.closed:
-            return False, "Server LDAP non raggiungibile.", None
+        try:
+            search_conn.open()
+            if search_conn.closed:
+                return False, "Server LDAP non raggiungibile.", None
 
-        if is_ldap and config.require_tls and not client_strategy:
-            search_conn.start_tls()
+            if is_ldap and config.require_tls and not client_strategy:
+                if not search_conn.start_tls():
+                    logger.warning(
+                        "ldap_start_tls_failed",
+                        phase="service_bind",
+                        server_url=config.server_url,
+                    )
+                    return False, "Negoziazione StartTLS LDAP fallita.", None
 
-        if config.bind_dn and not search_conn.bind():
-            res_desc = str(search_conn.result.get("description") or "")
-            res_msg = str(search_conn.result.get("message") or "")
-            last_err = str(search_conn.last_error or "")
-            ad_diag = parse_ad_diagnostic(res_msg)
-            logger.warning(
-                "ldap_service_account_bind_failed",
-                bind_dn=config.bind_dn,
-                description=res_desc,
-                server_message=res_msg,
-                last_error=last_err,
-                ad_diagnostic=ad_diag,
-            )
-            diag_str = f" ({ad_diag})" if ad_diag else (f" ({res_desc})" if res_desc else "")
-            return False, f"Errore di autenticazione dell'account di servizio LDAP{diag_str}.", None
+            if config.bind_dn and not search_conn.bind():
+                res_desc = str(search_conn.result.get("description") or "")
+                res_msg = str(search_conn.result.get("message") or "")
+                last_err = str(search_conn.last_error or "")
+                ad_diag = parse_ad_diagnostic(res_msg)
+                logger.warning(
+                    "ldap_service_account_bind_failed",
+                    bind_dn=config.bind_dn,
+                    description=res_desc,
+                    server_message=res_msg,
+                    last_error=last_err,
+                    ad_diagnostic=ad_diag,
+                )
+                diag_str = f" ({ad_diag})" if ad_diag else (f" ({res_desc})" if res_desc else "")
+                return False, f"Errore di autenticazione dell'account di servizio LDAP{diag_str}.", None
 
-        # 2. Search for user DN
-        safe_user = escape_filter_chars(clean_username)
-        search_filter = config.user_filter.replace("{username}", safe_user)
+            # 2. Search for user DN
+            safe_user = escape_filter_chars(clean_username)
+            search_filter = config.user_filter.replace("{username}", safe_user)
 
-        attributes_to_fetch = ["mail", "displayName", "cn"]
-        if config.group_attribute:
-            attributes_to_fetch.append(config.group_attribute)
+            attributes_to_fetch = ["mail", "displayName", "cn"]
+            if config.group_attribute:
+                attributes_to_fetch.append(config.group_attribute)
 
-        search_ok = search_conn.search(
-            search_base=config.base_dn,
-            search_filter=search_filter,
-            search_scope=SUBTREE,
-            attributes=attributes_to_fetch,
-        )
-
-        if not search_ok or len(search_conn.entries) == 0:
-            logger.info("ldap_user_not_found", username=clean_username)
-            search_conn.unbind()
-            return (
-                False,
-                "Credenziali non valide o utente non trovato in Active Directory/LDAP.",
-                None,
+            search_ok = search_conn.search(
+                search_base=config.base_dn,
+                search_filter=search_filter,
+                search_scope=SUBTREE,
+                attributes=attributes_to_fetch,
             )
 
-        if len(search_conn.entries) > 1:
-            logger.warning(
-                "ldap_ambiguous_user", username=clean_username, count=len(search_conn.entries)
-            )
-            search_conn.unbind()
-            return False, "Filtro LDAP ambiguo: identificati utenti multipli.", None
+            if not search_ok or len(search_conn.entries) == 0:
+                logger.info("ldap_user_not_found", username=clean_username)
+                return (
+                    False,
+                    "Credenziali non valide o utente non trovato in Active Directory/LDAP.",
+                    None,
+                )
 
-        user_entry = search_conn.entries[0]
-        user_dn = user_entry.entry_dn
-        search_conn.unbind()
+            if len(search_conn.entries) > 1:
+                logger.warning(
+                    "ldap_ambiguous_user", username=clean_username, count=len(search_conn.entries)
+                )
+                return False, "Filtro LDAP ambiguo: identificati utenti multipli.", None
+
+            user_entry = search_conn.entries[0]
+            user_dn = user_entry.entry_dn
+        finally:
+            with contextlib.suppress(Exception):
+                search_conn.unbind()
 
         # 3. User direct bind to verify password
         user_conn_kwargs: dict[str, Any] = {
@@ -418,31 +431,39 @@ def authenticate_ldap_user(
             user_conn_kwargs["client_strategy"] = client_strategy
 
         user_conn = Connection(**user_conn_kwargs)
-        user_conn.open()
-        if user_conn.closed:
-            return False, "Impossibile connettersi a LDAP per la verifica delle credenziali.", None
+        try:
+            user_conn.open()
+            if user_conn.closed:
+                return False, "Impossibile connettersi a LDAP per la verifica delle credenziali.", None
 
-        if is_ldap and config.require_tls and not client_strategy:
-            user_conn.start_tls()
+            if is_ldap and config.require_tls and not client_strategy:
+                if not user_conn.start_tls():
+                    logger.warning(
+                        "ldap_start_tls_failed",
+                        phase="user_bind",
+                        server_url=config.server_url,
+                    )
+                    return False, "Negoziazione StartTLS LDAP fallita.", None
 
-        if not user_conn.bind():
-            res_desc = str(user_conn.result.get("description") or "")
-            res_msg = str(user_conn.result.get("message") or "")
-            last_err = str(user_conn.last_error or "")
-            ad_diag = parse_ad_diagnostic(res_msg)
-            logger.info(
-                "ldap_invalid_credentials",
-                username=clean_username,
-                dn=user_dn,
-                description=res_desc,
-                server_message=res_msg,
-                last_error=last_err,
-                ad_diagnostic=ad_diag,
-            )
-            diag_str = f" ({ad_diag})" if ad_diag else ""
-            return False, f"Password LDAP non valida{diag_str}.", None
-
-        user_conn.unbind()
+            if not user_conn.bind():
+                res_desc = str(user_conn.result.get("description") or "")
+                res_msg = str(user_conn.result.get("message") or "")
+                last_err = str(user_conn.last_error or "")
+                ad_diag = parse_ad_diagnostic(res_msg)
+                logger.info(
+                    "ldap_invalid_credentials",
+                    username=clean_username,
+                    dn=user_dn,
+                    description=res_desc,
+                    server_message=res_msg,
+                    last_error=last_err,
+                    ad_diagnostic=ad_diag,
+                )
+                diag_str = f" ({ad_diag})" if ad_diag else ""
+                return False, f"Password LDAP non valida{diag_str}.", None
+        finally:
+            with contextlib.suppress(Exception):
+                user_conn.unbind()
 
         # 4. Extract user attributes
         display_name: str | None = None

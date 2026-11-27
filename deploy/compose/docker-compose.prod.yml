@@ -5,9 +5,12 @@ name: embervault
 services:
   postgres:
     environment:
+      POSTGRES_PASSWORD: null
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
     secrets:
       - postgres_password
+    security_opt:
+      - no-new-privileges:true
     deploy:
       resources:
         limits:
@@ -22,9 +25,14 @@ services:
   migrate:
     environment:
       EMBERVAULT_ENV: prod
+      DATABASE_URL: null
+      POSTGRES_PASSWORD: null
+      EMBERVAULT_MASTER_KEY: null
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      EMBERVAULT_MASTER_KEY_FILE: /run/secrets/master_key
     secrets:
       - postgres_password
+      - master_key
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -40,6 +48,11 @@ services:
       EMBERVAULT_ENV: prod
       EMBERVAULT_LOG_FORMAT: json
       EMBERVAULT_DEV_NOAUTH: "false"
+      DATABASE_URL: null
+      POSTGRES_PASSWORD: null
+      EMBERVAULT_MASTER_KEY: null
+      EMBERVAULT_SECRET_KEY: null
+      EMBERVAULT_INTERNAL_API_TOKEN: null
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       EMBERVAULT_MASTER_KEY_FILE: /run/secrets/master_key
       EMBERVAULT_SECRET_KEY_FILE: /run/secrets/secret_key
@@ -71,6 +84,10 @@ services:
     environment:
       EMBERVAULT_ENV: prod
       EMBERVAULT_LOG_FORMAT: json
+      DATABASE_URL: null
+      POSTGRES_PASSWORD: null
+      EMBERVAULT_MASTER_KEY: null
+      EMBERVAULT_INTERNAL_API_TOKEN: null
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
       EMBERVAULT_MASTER_KEY_FILE: /run/secrets/master_key
       EMBERVAULT_INTERNAL_API_TOKEN_FILE: /run/secrets/internal_api_token
@@ -100,12 +117,13 @@ services:
     environment:
       EMBERVAULT_ENV: prod
       EMBERVAULT_LOG_FORMAT: json
+      EMBERVAULT_INTERNAL_API_TOKEN: null
       EMBERVAULT_INTERNAL_API_TOKEN_FILE: /run/secrets/internal_api_token
     secrets:
       - internal_api_token
     read_only: true
     tmpfs:
-      - /tmp:rw,nosuid,size=128m
+      - /tmp:rw,noexec,nosuid,size=128m
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -125,6 +143,7 @@ services:
     environment:
       EMBERVAULT_ENV: prod
       EMBERVAULT_LOG_FORMAT: json
+      TOKEN: null
       TOKEN_FILE: /run/secrets/proxy_1_token
     secrets:
       - proxy_1_token
@@ -150,6 +169,7 @@ services:
     environment:
       EMBERVAULT_ENV: prod
       EMBERVAULT_LOG_FORMAT: json
+      TOKEN: null
       TOKEN_FILE: /run/secrets/proxy_2_token
     secrets:
       - proxy_2_token
@@ -171,6 +191,35 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  portal:
+    environment:
+      EMBERVAULT_ENV: prod
+      EMBERVAULT_LOG_FORMAT: json
+      PORTAL_SECRET_KEY: null
+      PORTAL_SECRET_KEY_FILE: /run/secrets/portal_secret_key
+      EMBERVAULT_INTERNAL_API_TOKEN: null
+      EMBERVAULT_INTERNAL_API_TOKEN_FILE: /run/secrets/internal_api_token
+    secrets:
+      - portal_secret_key
+      - internal_api_token
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 secrets:
   postgres_password:
     file: ../../deploy/secrets/postgres_password.txt
@@ -180,6 +229,8 @@ secrets:
     file: ../../deploy/secrets/secret_key.txt
   internal_api_token:
     file: ../../deploy/secrets/internal_api_token.txt
+  portal_secret_key:
+    file: ../../deploy/secrets/portal_secret_key.txt
   proxy_1_token:
     file: ../../deploy/secrets/proxy_1_token.txt
   proxy_2_token:

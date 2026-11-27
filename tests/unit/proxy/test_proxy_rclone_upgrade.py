@@ -68,17 +68,64 @@ def test_proxy_rclone_upgrade_endpoint(proxy_client: FlaskClient) -> None:
     )
     assert resp.status_code == 400
 
-    # Successful upgrade with mock_success=True
-    with patch("subprocess.run") as mock_sub:
+    # Successful upgrade verified against SHA256SUMS
+    import hashlib
+    import io
+    import zipfile
+    from unittest.mock import MagicMock
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("rclone-v1.69.0/rclone", "#!/bin/sh\necho rclone v1.69.0\n")
+        zf.writestr("rclone-v1.69.0/rclone.exe", "@echo off\necho rclone v1.69.0\n")
+    zip_bytes = zip_buf.getvalue()
+    zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+
+    def _mock_get_valid(url: str, **kwargs: object) -> MagicMock:
+        m = MagicMock()
+        m.status_code = 200
+        if url.endswith("/SHA256SUMS"):
+            ver_tag = url.rsplit("/", 2)[-2]
+            ver_num = ver_tag.lstrip("v")
+            m.text = (
+                f"{zip_sha}  rclone-v{ver_num}-linux-amd64.zip\n"
+                f"{zip_sha}  rclone-v{ver_num}-linux-arm64.zip\n"
+                f"{zip_sha}  rclone-v{ver_num}-windows-amd64.zip\n"
+                f"{zip_sha}  rclone-v{ver_num}-windows-arm64.zip\n"
+                f"{zip_sha}  rclone-v{ver_num}-osx-amd64.zip\n"
+                f"{zip_sha}  rclone-v{ver_num}-osx-arm64.zip\n"
+            )
+        else:
+            m.iter_content.return_value = [zip_bytes]
+        return m
+
+    with patch("requests.get", side_effect=_mock_get_valid), patch("subprocess.run") as mock_sub:
         mock_sub.return_value.returncode = 0
         mock_sub.return_value.stdout = "rclone v1.69.0\n"
 
         resp = proxy_client.post(
             "/v1/system/rclone/upgrade",
             headers=headers,
-            json={"version": "1.69.0", "mock_success": True},
+            json={"version": "1.69.0"},
         )
         assert resp.status_code == 200
         data = resp.get_json()
         assert data["status"] == "ok"
         assert "1.69.0" in data["version"]
+
+    # Checksum mismatch is rejected even if mock_success=True is passed in payload
+    def _mock_get_bad_checksum(url: str, **kwargs: object) -> MagicMock:
+        m = _mock_get_valid(url, **kwargs)
+        if not url.endswith("/SHA256SUMS"):
+            m.iter_content.return_value = [b"tampered-payload-not-matching-sha256"]
+        return m
+
+    with patch("requests.get", side_effect=_mock_get_bad_checksum):
+        resp_bad = proxy_client.post(
+            "/v1/system/rclone/upgrade",
+            headers=headers,
+            json={"version": "1.69.1", "mock_success": True},
+        )
+        assert resp_bad.status_code == 502
+        bad_data = resp_bad.get_json()
+        assert bad_data["error"] == "checksum_mismatch"

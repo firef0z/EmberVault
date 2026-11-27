@@ -196,6 +196,107 @@ save_deploy_choices() {
 }
 
 # ============================================================
+# Helper per gestione segreti con permessi 0600
+# ============================================================
+
+gen_random_hex() {
+  local bytes="${1:-32}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import secrets; print(secrets.token_hex(${bytes}))"
+  else
+    head -c "$bytes" /dev/urandom | od -An -tx1 | tr -d ' \n'
+  fi
+}
+
+gen_random_urlsafe() {
+  local bytes="${1:-32}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c "import secrets; print(secrets.token_urlsafe(${bytes}))"
+  else
+    head -c "$bytes" /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'
+  fi
+}
+
+write_secret_file() {
+  local target_file="$1"
+  local secret_value="$2"
+  local tmp_file="${target_file}.tmp.$$"
+  sudo bash -c "umask 077 && printf '%s\n' \"\$1\" > \"\$2\" && chmod 600 \"\$2\" && mv -f \"\$2\" \"\$3\"" _ "$secret_value" "$tmp_file" "$target_file"
+}
+
+sync_container_secret_permissions() {
+  local secrets_dir="$1"
+  sudo chown 0:0 "$secrets_dir"
+  sudo chmod 700 "$secrets_dir"
+  sudo bash -c 'shopt -s nullglob; files=("$1"/*.txt); if ((${#files[@]} > 0)); then chown 0:10001 "${files[@]}" && chmod 640 "${files[@]}"; fi' _ "$secrets_dir"
+}
+
+wait_for_postgres_ready() {
+  local max_attempts=30
+  local attempt=1
+  while [[ $attempt -le $max_attempts ]]; do
+    if sudo docker exec embervault-postgres sh -c 'pg_isready -U "${POSTGRES_USER:-embervault}" -d "${POSTGRES_DB:-embervault}"' >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 2
+    attempt=$((attempt + 1))
+  done
+  echo "Error: PostgreSQL did not become ready in time." >&2
+  return 1
+}
+
+sync_postgres_password_from_secret() {
+  printf '%s\n' "SELECT format('ALTER USER %I WITH PASSWORD %L', current_user, :'pw') \gexec" | \
+    sudo docker exec -i embervault-postgres sh -c 'set -e; PW="$(tr -d "\r\n" < /run/secrets/postgres_password)"; exec psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-embervault}" -d "${POSTGRES_DB:-embervault}" -v pw="$PW"' >/dev/null
+}
+
+ensure_prompted_secret_file() {
+  local target_file="$1"
+  local label="$2"
+  local min_len="$3"
+  local generator="$4"
+  local gen_bytes="$5"
+  local env_override="${6:-}"
+  local was_generated_var="${7:-}"
+
+  if sudo test -s "$target_file"; then
+    if [[ -n "$was_generated_var" ]]; then
+      printf -v "$was_generated_var" '%s' "false"
+    fi
+    return 0
+  fi
+
+  local val="$env_override"
+  if [[ -z "$val" ]] && { [[ -t 0 ]] || [[ -e /dev/tty ]]; }; then
+    echo "Enter ${label} (or press ENTER to generate automatically):"
+    prompt_read_secret "${label}: " val
+    echo
+  fi
+
+  local generated="false"
+  if [[ -z "$val" ]]; then
+    if [[ "$generator" == "hex" ]]; then
+      val="$(gen_random_hex "$gen_bytes")"
+    else
+      val="$(gen_random_urlsafe "$gen_bytes")"
+    fi
+    generated="true"
+    echo "Generated secure random ${label}."
+  fi
+
+  if [[ ${#val} -lt $min_len ]]; then
+    echo "Error: ${label} must contain at least ${min_len} characters." >&2
+    exit 1
+  fi
+
+  write_secret_file "$target_file" "$val"
+  if [[ -n "$was_generated_var" ]]; then
+    printf -v "$was_generated_var" '%s' "$generated"
+  fi
+  unset val
+}
+
+# ============================================================
 # 1. Installazione requisiti di sistema
 # ============================================================
 
@@ -559,14 +660,53 @@ case "$DEPLOY_ROLE" in
     } | sudo tee "$CORE_ENV_FILE" "$DEPLOY_DIR/deploy/compose/.env" >/dev/null
     sudo chmod 600 "$CORE_ENV_FILE" "$DEPLOY_DIR/deploy/compose/.env"
 
-    # E. Generazione Secret di produzione se mancanti
+    # E. Generazione e sincronizzazione Secret di produzione se mancanti
+    REPO_SECRETS_DIR="$DEPLOY_DIR/deploy/secrets"
+    sudo mkdir -p "$REPO_SECRETS_DIR"
+    sudo chmod 700 "$REPO_SECRETS_DIR" "$SECRETS_DIR"
+
     if command -v python3 >/dev/null 2>&1 && [[ -f "$DEPLOY_DIR/deploy/scripts/generate_secrets.py" ]]; then
       echo "Checking and generating application secrets..."
-      python3 "$DEPLOY_DIR/deploy/scripts/generate_secrets.py" --output-dir "$DEPLOY_DIR/deploy/secrets" >/dev/null 2>&1 || true
+      sudo python3 "$DEPLOY_DIR/deploy/scripts/generate_secrets.py" --output-dir "$REPO_SECRETS_DIR"
+    fi
+
+    # Garantisce la presenza di tutti i segreti (anche se python3 non fosse presente o mancassero file)
+    ensure_prompted_secret_file "$REPO_SECRETS_DIR/postgres_password.txt" "POSTGRES_PASSWORD" 16 "urlsafe" 32 "${POSTGRES_PASSWORD:-}"
+    ensure_prompted_secret_file "$REPO_SECRETS_DIR/master_key.txt" "EMBERVAULT_MASTER_KEY" 32 "hex" 32 "${EMBERVAULT_MASTER_KEY:-}"
+    ensure_prompted_secret_file "$REPO_SECRETS_DIR/secret_key.txt" "EMBERVAULT_SECRET_KEY" 32 "hex" 32 "${EMBERVAULT_SECRET_KEY:-}"
+    ensure_prompted_secret_file "$REPO_SECRETS_DIR/internal_api_token.txt" "EMBERVAULT_INTERNAL_API_TOKEN" 32 "urlsafe" 48 "${EMBERVAULT_INTERNAL_API_TOKEN:-}"
+    ensure_prompted_secret_file "$REPO_SECRETS_DIR/portal_secret_key.txt" "PORTAL_SECRET_KEY" 32 "hex" 32 "${PORTAL_SECRET_KEY:-}"
+
+    # F. Password iniziale bootstrap 'admin' (generata o richiesta solo alla prima installazione)
+    ADMIN_BOOTSTRAP_FILE="$SECRETS_DIR/.initial-admin-password"
+    INITIAL_ADMIN_PASSWORD=""
+    INITIAL_ADMIN_GENERATED="false"
+    INITIAL_ADMIN_FORCE_CHANGE="false"
+    if ! sudo test -s "$ADMIN_BOOTSTRAP_FILE"; then
+      ensure_prompted_secret_file \
+        "$ADMIN_BOOTSTRAP_FILE" \
+        "initial 'admin' password" \
+        8 \
+        "urlsafe" \
+        16 \
+        "${EMBERVAULT_INITIAL_ADMIN_PASSWORD:-}" \
+        INITIAL_ADMIN_GENERATED
+      INITIAL_ADMIN_PASSWORD="$(sudo cat "$ADMIN_BOOTSTRAP_FILE" | tr -d '\r\n')"
+      if [[ "$INITIAL_ADMIN_GENERATED" == "true" ]]; then
+        INITIAL_ADMIN_FORCE_CHANGE="true"
+      fi
     fi
 
     COMPOSE_BASE="$DEPLOY_DIR/deploy/compose/docker-compose.yml"
+    COMPOSE_PROD="$DEPLOY_DIR/deploy/compose/docker-compose.prod.yml"
     COMPOSE_FILES=("-f" "$COMPOSE_BASE")
+    if [[ "$PRODUCTION_MODE" == "true" ]]; then
+      if [[ ! -f "$COMPOSE_PROD" ]]; then
+        echo "Error: $COMPOSE_PROD not found." >&2
+        exit 1
+      fi
+      COMPOSE_FILES+=("-f" "$COMPOSE_PROD")
+    fi
     COMPOSE_SERVICES=(postgres migrate app orchestrator hook-runner)
 
     # Se richiesto Portal locale
@@ -592,19 +732,26 @@ case "$DEPLOY_ROLE" in
         echo "services:"
         for ((i = 1; i <= PROXY_COUNT; i++)); do
           PROXY_TOKEN_FILE="$SECRETS_DIR/.proxy-${i}-token"
+          REPO_PROXY_TOKEN_FILE="$REPO_SECRETS_DIR/proxy_${i}_token.txt"
 
           if ! sudo test -s "$PROXY_TOKEN_FILE"; then
-            PROXY_TOKEN_VALUE="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            if [[ "$i" -le 2 ]] && sudo test -s "$REPO_PROXY_TOKEN_FILE"; then
+              PROXY_TOKEN_VALUE="$(sudo cat "$REPO_PROXY_TOKEN_FILE" | tr -d '\r\n')"
+            else
+              PROXY_TOKEN_VALUE="$(gen_random_hex 32)"
+            fi
             if [[ ${#PROXY_TOKEN_VALUE} -lt 32 ]]; then
               echo "Error: unable to generate a valid token for proxy $i." >&2
               exit 1
             fi
-            printf '%s\n' "$PROXY_TOKEN_VALUE" | sudo tee "$PROXY_TOKEN_FILE" >/dev/null
-            sudo chmod 600 "$PROXY_TOKEN_FILE"
+            write_secret_file "$PROXY_TOKEN_FILE" "$PROXY_TOKEN_VALUE"
             unset PROXY_TOKEN_VALUE
           fi
 
           PROXY_TOKEN="$(sudo cat "$PROXY_TOKEN_FILE" | tr -d '\r\n')"
+          if [[ "$i" -le 2 ]]; then
+            write_secret_file "$REPO_PROXY_TOKEN_FILE" "$PROXY_TOKEN"
+          fi
 
           cat <<EOF
   proxy-${i}:
@@ -632,6 +779,17 @@ case "$DEPLOY_ROLE" in
       start_period: 10s
     restart: unless-stopped
 EOF
+          if [[ "$PRODUCTION_MODE" == "true" ]]; then
+            cat <<EOF
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+EOF
+          fi
           if [[ "$i" -lt "$PROXY_COUNT" ]]; then
             echo
           fi
@@ -654,11 +812,59 @@ EOF
       done
     fi
 
+    # Assicura che i file in deploy/secrets/*.txt siano leggibili da UID/GID 10001 nei container
+    sync_container_secret_permissions "$REPO_SECRETS_DIR"
+
+    COMPOSE_ENV_ARGS=(
+      EMBERVAULT_ENV="$CORE_ENV"
+      EMBERVAULT_DEV_NOAUTH="$CORE_DEV_NOAUTH"
+    )
+    if [[ -n "$INITIAL_ADMIN_PASSWORD" ]]; then
+      COMPOSE_ENV_ARGS+=(
+        EMBERVAULT_INITIAL_ADMIN_PASSWORD="$INITIAL_ADMIN_PASSWORD"
+        EMBERVAULT_INITIAL_ADMIN_FORCE_CHANGE="$INITIAL_ADMIN_FORCE_CHANGE"
+      )
+    fi
+
+    if [[ "$PRODUCTION_MODE" == "true" ]]; then
+      echo
+      echo "Ensuring PostgreSQL is running and aligned with production secrets..."
+      sudo env "${COMPOSE_ENV_ARGS[@]}" \
+        docker compose \
+          -p embervault \
+          "${COMPOSE_FILES[@]}" \
+          up -d postgres
+      wait_for_postgres_ready
+      sync_postgres_password_from_secret
+
+      echo "Building migrate image and running database migrations..."
+      sudo env "${COMPOSE_ENV_ARGS[@]}" \
+        docker compose \
+          -p embervault \
+          "${COMPOSE_FILES[@]}" \
+          run --rm --no-deps --build migrate python -m embervault_db.cli all
+
+      LEGACY_KEY_RUN_ARGS=()
+      if [[ -n "${EMBERVAULT_LEGACY_MASTER_KEY:-}" ]]; then
+        LEGACY_KEY_RUN_ARGS=(-e "EMBERVAULT_LEGACY_MASTER_KEY=${EMBERVAULT_LEGACY_MASTER_KEY}")
+      fi
+      echo "Checking and migrating legacy encrypted credentials to current master_key..."
+      if ! sudo env "${COMPOSE_ENV_ARGS[@]}" \
+        docker compose \
+          -p embervault \
+          "${COMPOSE_FILES[@]}" \
+          run --rm --no-deps "${LEGACY_KEY_RUN_ARGS[@]}" migrate \
+          python -m embervault_db.cli migrate-key --legacy-default; then
+        echo "Error: Failed to migrate existing encrypted DB credentials to the configured master_key." >&2
+        echo "If this installation previously used a custom EMBERVAULT_MASTER_KEY, re-run with:" >&2
+        echo "  EMBERVAULT_LEGACY_MASTER_KEY='<previous_master_key>' $0" >&2
+        exit 1
+      fi
+    fi
+
     echo
     echo "Starting Docker Compose stack for Primary Host..."
-    sudo env \
-      EMBERVAULT_ENV="$CORE_ENV" \
-      EMBERVAULT_DEV_NOAUTH="$CORE_DEV_NOAUTH" \
+    sudo env "${COMPOSE_ENV_ARGS[@]}" \
       docker compose \
         -p embervault \
         "${COMPOSE_FILES[@]}" \
@@ -674,8 +880,22 @@ EOF
     if [[ "$INSTALL_PORTAL" == "true" ]]; then
       echo "  - Public Portal:         http://${HOST_IP}:8083"
     fi
+    if [[ -n "$INITIAL_ADMIN_PASSWORD" ]]; then
+      echo "  - Initial Admin User:    admin"
+      echo "  - Initial Admin Pass:    ${INITIAL_ADMIN_PASSWORD}"
+      echo "    (Saved in ${ADMIN_BOOTSTRAP_FILE}; applies only to a fresh DB — existing DB passwords are preserved)"
+    fi
     if [[ "$EXPOSE_ORCHESTRATOR" == "true" ]]; then
       echo "  - Orchestrator Port:     0.0.0.0:8081 (exposed for external Public Portal)"
+    fi
+    if [[ "$PRODUCTION_MODE" == "true" || -n "${EMBERVAULT_METRICS_TOKEN:-}" ]]; then
+      METRICS_AUTH_TOKEN="${EMBERVAULT_METRICS_TOKEN:-$(sudo cat "$REPO_SECRETS_DIR/internal_api_token.txt" 2>/dev/null | tr -d '\r\n')}"
+      echo "  - Metrics Endpoint:      http://${HOST_IP}:8080/metrics"
+      echo "  - Metrics / Internal Bearer Token: ${METRICS_AUTH_TOKEN}"
+      echo "    (Header: 'Authorization: Bearer <token>' — stored in ${REPO_SECRETS_DIR}/internal_api_token.txt)"
+      unset METRICS_AUTH_TOKEN
+    else
+      echo "  - Metrics Endpoint:      http://${HOST_IP}:8080/metrics (no auth required in dev mode)"
     fi
     echo "  - Environment (ENV):     $CORE_ENV (EMBERVAULT_DEV_NOAUTH=$CORE_DEV_NOAUTH)"
     echo "  - Active local proxies:  $PROXY_COUNT"
@@ -803,27 +1023,25 @@ EOF
     fi
 
     PORTAL_KEY_FILE="$SECRETS_DIR/.portal-secret-key"
-    if ! sudo test -s "$PORTAL_KEY_FILE"; then
-      echo "Enter PORTAL_SECRET_KEY (or press ENTER to generate a random one):"
-      prompt_read_secret "Secret key: " PORTAL_KEY_INPUT
-      echo
+    ensure_prompted_secret_file "$PORTAL_KEY_FILE" "PORTAL_SECRET_KEY" 32 "hex" 32 "${PORTAL_SECRET_KEY:-}"
+    PORTAL_KEY="$(sudo cat "$PORTAL_KEY_FILE" | tr -d '\r\n')"
 
-      if [[ -z "$PORTAL_KEY_INPUT" ]]; then
-        PORTAL_KEY_INPUT="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-        echo "Generated new random secret key for Portal sessions."
+    INTERNAL_TOKEN_FILE="$SECRETS_DIR/.internal-api-token"
+    if ! sudo test -s "$INTERNAL_TOKEN_FILE"; then
+      INTERNAL_TOKEN_INPUT="${EMBERVAULT_INTERNAL_API_TOKEN:-}"
+      if [[ -z "$INTERNAL_TOKEN_INPUT" ]] && { [[ -t 0 ]] || [[ -e /dev/tty ]]; }; then
+        echo "Enter EMBERVAULT_INTERNAL_API_TOKEN from the Primary Host (required for Orchestrator auth):"
+        prompt_read_secret "Internal API Token: " INTERNAL_TOKEN_INPUT
+        echo
       fi
-
-      if [[ ${#PORTAL_KEY_INPUT} -lt 32 ]]; then
-        echo "Error: secret key must contain at least 32 characters." >&2
+      if [[ -z "$INTERNAL_TOKEN_INPUT" ]]; then
+        echo "Error: EMBERVAULT_INTERNAL_API_TOKEN cannot be empty for External Portal." >&2
         exit 1
       fi
-
-      printf '%s\n' "$PORTAL_KEY_INPUT" | sudo tee "$PORTAL_KEY_FILE" >/dev/null
-      sudo chmod 600 "$PORTAL_KEY_FILE"
-      unset PORTAL_KEY_INPUT
+      write_secret_file "$INTERNAL_TOKEN_FILE" "$INTERNAL_TOKEN_INPUT"
+      unset INTERNAL_TOKEN_INPUT
     fi
-
-    PORTAL_KEY="$(sudo cat "$PORTAL_KEY_FILE" | tr -d '\r\n')"
+    INTERNAL_API_TOKEN="$(sudo cat "$INTERNAL_TOKEN_FILE" | tr -d '\r\n')"
 
     PORTAL_PORT="${PORTAL_PORT:-}"
     if [[ -z "$PORTAL_PORT" ]]; then
@@ -859,6 +1077,7 @@ EOF
     sudo env \
       EMBERVAULT_ORCHESTRATOR_URL="$ORCH_URL" \
       PORTAL_SECRET_KEY="$PORTAL_KEY" \
+      EMBERVAULT_INTERNAL_API_TOKEN="$INTERNAL_API_TOKEN" \
       PORTAL_PORT="$PORTAL_PORT" \
       docker compose \
         -p "$STACK_NAME" \
@@ -876,6 +1095,7 @@ EOF
     echo "  - Portal reachable at:   http://${HOST_IP}:$PORTAL_PORT"
     echo "============================================================"
     unset PORTAL_KEY
+    unset INTERNAL_API_TOKEN
     ;;
 
   4|demo)
@@ -951,7 +1171,7 @@ EOF
 
     # Secret generation if missing
     if command -v python3 >/dev/null 2>&1 && [[ -f "$DEPLOY_DIR/deploy/scripts/generate_secrets.py" ]]; then
-      python3 "$DEPLOY_DIR/deploy/scripts/generate_secrets.py" --output-dir "$DEPLOY_DIR/deploy/secrets" >/dev/null 2>&1 || true
+      sudo python3 "$DEPLOY_DIR/deploy/scripts/generate_secrets.py" --output-dir "$DEPLOY_DIR/deploy/secrets"
     fi
 
     COMPOSE_BASE="$DEPLOY_DIR/deploy/compose/docker-compose.yml"
@@ -985,6 +1205,7 @@ EOF
     echo "  EmberVault Demo Mode deploy completed successfully!"
     echo "  - Web App Console URL:   ${DEMO_URL}"
     echo "  - Public Portal URL:     ${DEMO_PORTAL_URL}"
+    echo "  - Metrics Endpoint:      ${DEMO_URL}/metrics (no auth required in demo/dev mode)"
     echo "  - Username:              demo"
     echo "  - Password:              demo"
     echo "  - Stack Name:            $STACK_NAME"

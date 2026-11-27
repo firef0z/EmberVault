@@ -1,6 +1,6 @@
 [project]
 name = "embervault-common"
-version = "1.0.0"
+version = "1.0.1"
 description = "EmberVault common library (no DB dependencies)"
 readme = "README.md"
 requires-python = ">=3.12"

@@ -75,7 +75,7 @@ class HealthMonitor:
                 proxy=proxy,
                 new_state=ProxyState.ONLINE,
                 latency_ms=1.5,
-                version=status.version or "1.0.0",
+                version=status.version or "1.0.1",
                 rclone_version=status.rclone_version or "v1.66.0",
                 os_family="linux",
                 arch="x86_64",

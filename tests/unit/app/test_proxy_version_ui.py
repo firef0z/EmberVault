@@ -92,9 +92,10 @@ def test_incompatible_proxy_shows_banner_and_badge_on_proxies_page(
         or "Incompatible proxy version detected" in html
     )
 
-    # Status column should show Incompatible badge
+    # Status column should show Incompatible badge and preserve real DB state attribute
     assert "Incompatibile" in html or "Incompatible" in html
     assert "v0.1.0" in html
+    assert 'data-proxy-state="offline"' in html
 
 
 def test_compatible_proxy_does_not_show_incompatible_banner(
@@ -113,7 +114,7 @@ def test_compatible_proxy_does_not_show_incompatible_banner(
             token_encrypted=token,
             cert_fingerprint_sha256="bb" * 32,
             is_enabled=True,
-            proxy_version="1.0.0",
+            proxy_version="1.0.1",
         )
         session.add(proxy)
         session.flush()
@@ -139,4 +140,48 @@ def test_compatible_proxy_does_not_show_incompatible_banner(
 
     # Status column should show Online badge
     assert "badge-online" in html
-    assert "v1.0.0" in html
+    assert "v1.0.1" in html
+
+
+def test_untrusted_proxy_with_stale_version_shows_untrusted_badge_and_retrust_button(
+    app_and_db: tuple[FlaskClient, sessionmaker[Session]],
+) -> None:
+    """An untrusted proxy with a stale DB version must keep badge-untrusted/data-proxy-state to avoid SSE reload loops."""
+    client, session_factory = app_and_db
+
+    with session_factory() as session:
+        pid = uuid4()
+        token = ProxyRepository.encrypt_token("tok" * 15, pid)
+        proxy = Proxy(
+            id=pid,
+            name="Proxy-Untrusted-Upgraded",
+            host="192.168.1.102",
+            port=8443,
+            token_encrypted=token,
+            cert_fingerprint_sha256="cc" * 32,
+            is_enabled=True,
+            proxy_version="1.0.0",
+        )
+        session.add(proxy)
+        session.flush()
+
+        status = ProxyStatus(
+            proxy_id=pid,
+            state=ProxyState.UNTRUSTED,
+            last_error_code=ErrorCode.PROXY_CERT_MISMATCH,
+            consecutive_failures=1,
+            consecutive_successes=0,
+            running_tasks=0,
+            capacity=2,
+            latency_ms=10,
+        )
+        session.add(status)
+        session.commit()
+
+    resp = client.get("/proxies")
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+
+    assert 'data-proxy-state="untrusted"' in html
+    assert "badge-untrusted" in html
+    assert "btn-retrust-proxy" in html

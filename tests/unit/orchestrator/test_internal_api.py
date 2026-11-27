@@ -292,3 +292,57 @@ class TestInternalApiPublicShares:
         )
         assert res_val.status_code == 403
         assert "disattivato" in res_val.get_json()["message"]
+
+    def test_internal_api_auth_enforced(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from embervault_common.config import OrchestratorSettings
+        from embervault_db.models.base import Base
+        from embervault_orchestrator.factory import create_orchestrator_app
+
+        engine = create_engine("sqlite:///:memory:")
+        Base.metadata.create_all(engine)
+        session_factory = sessionmaker(bind=engine, expire_on_commit=False)
+
+        monkeypatch.setenv("EMBERVAULT_INTERNAL_API_TOKEN", "super-secret-internal-token-32ch")
+        monkeypatch.delenv("EMBERVAULT_INTERNAL_API_TOKEN_FILE", raising=False)
+
+        # When token is configured, missing/wrong Bearer returns 401 and valid Bearer succeeds
+        settings_auth = OrchestratorSettings(orch_port=8081)
+        app_auth = create_orchestrator_app(
+            settings_auth,
+            session_factory=session_factory,
+            enable_background_services=False,
+        )
+        client_auth = app_auth.test_client()
+
+        assert client_auth.get("/internal/v1/public-shares/branding").status_code == 401
+        assert (
+            client_auth.get(
+                "/internal/v1/public-shares/branding",
+                headers={"Authorization": "Bearer wrong-token"},
+            ).status_code
+            == 401
+        )
+        assert (
+            client_auth.get(
+                "/internal/v1/public-shares/branding",
+                headers={"Authorization": "Bearer super-secret-internal-token-32ch"},
+            ).status_code
+            == 200
+        )
+
+        # In prod without TESTING, unset internal token fails closed (503)
+        monkeypatch.delenv("EMBERVAULT_INTERNAL_API_TOKEN", raising=False)
+        settings_prod = OrchestratorSettings(env="prod", orch_port=8081)
+        app_prod = create_orchestrator_app(
+            settings_prod,
+            session_factory=session_factory,
+            enable_background_services=False,
+        )
+        app_prod.config["TESTING"] = False
+        client_prod = app_prod.test_client()
+        resp_prod = client_prod.get("/internal/v1/public-shares/branding")
+        assert resp_prod.status_code == 503
+        assert resp_prod.get_json()["error"] == "service_misconfigured"

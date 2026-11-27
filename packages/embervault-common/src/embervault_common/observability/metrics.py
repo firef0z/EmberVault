@@ -347,7 +347,7 @@ def init_service_metrics(
 
             version = __version__
         except Exception:
-            version = "1.0.0"
+            version = "1.0.1"
 
     try:
         for metric in list(SERVICE_INFO.collect()):

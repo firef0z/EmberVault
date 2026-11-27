@@ -4,15 +4,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from flask import Flask, Response, jsonify
+from flask import Flask, Response, jsonify, request
 
-from embervault_common.config import OrchestratorSettings
+from embervault_common.config import OrchestratorSettings, SecuritySettings
 from embervault_common.observability import (
     configure_logging,
     create_metrics_middleware,
     generate_metrics_response,
     get_logger,
     init_service_metrics,
+)
+from embervault_common.security.tokens import (
+    compare_tokens,
+    extract_bearer_token,
+    resolve_env_or_file,
 )
 from embervault_orchestrator.internal_api import internal_api
 
@@ -41,6 +46,19 @@ def create_orchestrator_app(
 
     app = Flask(__name__)
     app.config["SETTINGS"] = settings
+
+    sec_settings = SecuritySettings.load()
+    internal_api_token = (
+        sec_settings.internal_api_token.get_secret_value().strip()
+        if sec_settings.internal_api_token
+        else ""
+    )
+    app.config["INTERNAL_API_TOKEN"] = internal_api_token
+    explicit_metrics_token = resolve_env_or_file(
+        "EMBERVAULT_METRICS_TOKEN", "EMBERVAULT_METRICS_TOKEN_FILE"
+    )
+    app.config["METRICS_TOKEN"] = explicit_metrics_token or internal_api_token
+    app.config["METRICS_TOKEN_EXPLICIT"] = bool(explicit_metrics_token)
 
     is_custom_session = session_factory is not None
     if session_factory is None:
@@ -118,8 +136,36 @@ def create_orchestrator_app(
         return jsonify({"status": "ready", "service": "orchestrator"})
 
     @app.route("/metrics", methods=["GET"])
-    def metrics() -> Response:
+    def metrics() -> Response | tuple[Response, int]:
         """Prometheus metrics scrape endpoint."""
+        expected_metrics_token = str(app.config.get("METRICS_TOKEN") or "").strip()
+        require_metrics_auth = (
+            settings.env == "prod" and not app.config.get("TESTING")
+        ) or bool(app.config.get("METRICS_TOKEN_EXPLICIT"))
+        if require_metrics_auth:
+            if not expected_metrics_token:
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "error": "service_misconfigured",
+                            "message": "Metrics authentication token is not configured.",
+                        }
+                    ),
+                    503,
+                )
+            provided = extract_bearer_token(request.headers.get("Authorization"))
+            if not provided or not compare_tokens(provided, expected_metrics_token):
+                return (
+                    jsonify(
+                        {
+                            "status": "error",
+                            "error": "unauthorized",
+                            "message": "Invalid or missing metrics token.",
+                        }
+                    ),
+                    401,
+                )
         data, content_type = generate_metrics_response(
             session_factory=app.config.get("SESSION_FACTORY")
         )

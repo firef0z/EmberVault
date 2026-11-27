@@ -108,7 +108,7 @@
                 {% endif %}
               </div>
               <div class="proxy-mobile-status">
-                {% if p.is_incompatible %}
+                {% if p.is_incompatible and state != 'untrusted' %}
                 <span class="badge badge-offline" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3);">
                   <span class="badge-dot" style="background-color: #ef4444;"></span>
                   {{ _('status_incompatible') }}
@@ -149,13 +149,13 @@
             {% endif %}
           </td>
           <td>
-            {% if p.is_incompatible %}
-            <span class="badge badge-offline" id="badge-proxy-{{ p.name }}" title="{{ _('proxy_version_incompatible_tooltip') }} (v{{ p.proxy_version or '?' }} < v{{ min_proxy_version }})" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3);">
+            {% if p.is_incompatible and state != 'untrusted' %}
+            <span class="badge badge-offline" id="badge-proxy-{{ p.name }}" data-proxy-state="{{ state }}" title="{{ _('proxy_version_incompatible_tooltip') }} (v{{ p.proxy_version or '?' }} < v{{ min_proxy_version }})" style="background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3);">
               <span class="badge-dot" style="background-color: #ef4444;"></span>
               {{ _('status_incompatible') }}{% if p.proxy_version %} (v{{ p.proxy_version }}){% endif %}
             </span>
             {% else %}
-            <span class="badge badge-{{ state }}" id="badge-proxy-{{ p.name }}">
+            <span class="badge badge-{{ state }}" id="badge-proxy-{{ p.name }}" data-proxy-state="{{ state }}">
               <span class="badge-dot"></span>
               {{ _('status_' + state) }}
             </span>

@@ -236,7 +236,7 @@ def system_status() -> Response:
     return jsonify(
         {
             "status": "ok",
-            "version": "1.0.0",
+            "version": "1.0.1",
             "milestone": "M7",
             "env": settings.env,
             "dev_noauth": getattr(settings, "dev_noauth", False),
@@ -6301,6 +6301,14 @@ def backup_import() -> Response:
     admin_username = current_u.username if current_u else "admin"
 
     file_bytes = uploaded_file.read()
+    logger.info(
+        "backup_import_started",
+        filename=uploaded_file.filename,
+        size_bytes=len(file_bytes),
+        restore_audit=restore_audit,
+        restore_history=restore_history,
+        user=admin_username,
+    )
     session_factory = get_db()
     with session_factory() as session:
         try:
@@ -6318,6 +6326,11 @@ def backup_import() -> Response:
                 jsonify({"status": "error", "message": str(exc)}),
                 400,
             )
+
+    settings_store = current_app.config.get("SETTINGS_STORE")
+    if settings_store is not None:
+        settings_store.invalidate_cache()
+    logger.info("backup_import_succeeded", stats=stats, user=admin_username)
 
     return jsonify(
         {

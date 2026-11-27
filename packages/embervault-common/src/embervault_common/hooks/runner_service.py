@@ -6,7 +6,6 @@ master keys, or access to the backend/proxy networks.
 
 from __future__ import annotations
 
-import hmac
 import os
 import subprocess
 import sys
@@ -17,6 +16,11 @@ from embervault_common.hooks.executor import (
     HookExecutor,
 )
 from embervault_common.observability import configure_logging, get_logger
+from embervault_common.security.tokens import (
+    compare_tokens,
+    extract_bearer_token,
+    resolve_env_or_file,
+)
 
 logger = get_logger("embervault_hook_runner")
 
@@ -27,7 +31,12 @@ def create_hook_runner_app(
 ) -> Flask:
     """Create Flask application for hook runner sidecar."""
     app = Flask(__name__)
-    expected_token = (auth_token or os.environ.get("EMBERVAULT_INTERNAL_API_TOKEN") or "").strip()
+    expected_token = (
+        auth_token
+        or resolve_env_or_file(
+            "EMBERVAULT_INTERNAL_API_TOKEN", "EMBERVAULT_INTERNAL_API_TOKEN_FILE"
+        )
+    ).strip()
 
     @app.before_request
     def authenticate() -> Response | None:
@@ -36,15 +45,17 @@ def create_hook_runner_app(
             return None
 
         if not expected_token:
-            # If no token is configured, allow internal requests
-            return None
+            if app.config.get("TESTING"):
+                return None
+            return Response(
+                response='{"error": "Hook runner authentication token is not configured"}\n',
+                status=503,
+                mimetype="application/json",
+            )
 
-        auth_header = request.headers.get("Authorization", "")
-        token = ""
-        if auth_header.startswith("Bearer "):
-            token = auth_header[7:].strip()
+        token = extract_bearer_token(request.headers.get("Authorization"))
 
-        if not token or not hmac.compare_digest(token, expected_token):
+        if not token or not compare_tokens(token, expected_token):
             return Response(
                 response='{"error": "Unauthorized"}\n',
                 status=401,

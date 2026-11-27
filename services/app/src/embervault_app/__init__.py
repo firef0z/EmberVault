@@ -1,6 +1,6 @@
 """EmberVault Web UI Application service."""
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 from embervault_app.factory import create_app
 from embervault_app.orchestrator_client import (

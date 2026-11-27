@@ -27,7 +27,11 @@ from embervault_db.models import (
     UserSession,
     metadata,
 )
-from embervault_db.rotation import rotate_all_credentials
+from embervault_db.rotation import (
+    LEGACY_DEFAULT_MASTER_KEY,
+    migrate_credentials_master_key,
+    rotate_all_credentials,
+)
 from embervault_db.seed import seed_demo_data, seed_initial_data
 from embervault_db.session import (
     create_engine_from_settings,
@@ -43,7 +47,7 @@ from embervault_db.settings_store import (
     UnknownSettingError,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     "NAMING_CONVENTION",
@@ -52,6 +56,7 @@ __all__ = [
     "ErrorEvent",
     "InvalidSettingValueError",
     "Job",
+    "LEGACY_DEFAULT_MASTER_KEY",
     "JobDiscovery",
     "JobRun",
     "JobSource",
@@ -79,6 +84,7 @@ __all__ = [
     "create_session_factory",
     "get_session",
     "metadata",
+    "migrate_credentials_master_key",
     "rotate_all_credentials",
     "run_downgrade",
     "run_migrations",

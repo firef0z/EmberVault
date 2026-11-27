@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import SettingsConfigDict
@@ -90,7 +91,8 @@ class DatabaseSettings(EmberVaultSettings):
             return self.database_url.get_secret_value()
 
         pw = self.postgres_password.get_secret_value()
-        auth = f"{self.postgres_user}:{pw}" if pw else self.postgres_user
+        encoded_user = quote(self.postgres_user, safe="")
+        auth = f"{encoded_user}:{quote(pw, safe='')}" if pw else encoded_user
         return f"postgresql+psycopg://{auth}@{self.postgres_host}:{self.postgres_port}/{self.postgres_db}"
 
 
@@ -136,7 +138,7 @@ class OrchestratorSettings(CommonSettings):
     """Orchestrator service configuration (including dynamic settings)."""
 
     # Dynamic GUI overridable parameters
-    min_proxy_version: str = "1.0.0"
+    min_proxy_version: str = "1.0.1"
     heartbeat_interval_s: int = Field(default=15, ge=1)
     offline_after_failures: int = Field(default=3, ge=1)
     online_after_successes: int = Field(default=2, ge=1)

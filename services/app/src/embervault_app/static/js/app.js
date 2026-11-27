@@ -964,6 +964,7 @@ window.confirmAction = function({
   subtext = "",
   confirmText = window._t("btn_confirm", "Conferma"),
   confirmClass = "btn-danger",
+  loadingText = "",
   onConfirm = null,
 } = {}) {
   const modal = document.getElementById("app-confirm-modal");
@@ -999,12 +1000,24 @@ window.confirmAction = function({
     const newBtn = btnProceed.cloneNode(true);
     btnProceed.parentNode.replaceChild(newBtn, btnProceed);
     newBtn.addEventListener("click", async () => {
+      const closeButtons = modal.querySelectorAll('[data-close-modal="app-confirm-modal"]');
       newBtn.disabled = true;
+      closeButtons.forEach((btn) => { btn.disabled = true; });
+      const spinner = document.createElement("span");
+      spinner.className = "btn-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      const labelSpan = document.createElement("span");
+      labelSpan.textContent = loadingText || confirmText;
+      newBtn.style.gap = "8px";
+      newBtn.replaceChildren(spinner, labelSpan);
       try {
         if (typeof onConfirm === "function") {
           await onConfirm();
         }
       } finally {
+        closeButtons.forEach((btn) => { btn.disabled = false; });
+        newBtn.disabled = false;
+        newBtn.textContent = confirmText;
         window.closeModal("app-confirm-modal");
       }
     });

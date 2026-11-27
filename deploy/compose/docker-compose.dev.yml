@@ -10,6 +10,7 @@ services:
     command: ["gunicorn", "--reload", "--bind", "0.0.0.0:8080", "--workers", "2", "--threads", "8", "--timeout", "120", "--access-logfile", "-", "embervault_app.factory:create_app()"]
     environment:
       EMBERVAULT_LOG_LEVEL: "DEBUG"
+      EMBERVAULT_DEV_NOAUTH: "${EMBERVAULT_DEV_NOAUTH:-true}"
     volumes:
       - ../../packages/embervault-common/src/embervault_common:/app/packages/embervault-common/src/embervault_common:ro
       - ../../packages/embervault-db/src/embervault_db:/app/packages/embervault-db/src/embervault_db:ro

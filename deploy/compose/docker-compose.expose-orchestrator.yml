@@ -2,5 +2,5 @@
 services:
   orchestrator:
     ports:
-      - "${ORCHESTRATOR_PORT:-8081}:8081"
+      - "${ORCHESTRATOR_BIND_IP:-127.0.0.1}:${ORCHESTRATOR_PORT:-8081}:8081"
 

@@ -67,8 +67,10 @@ from embervault_common.security.tls_pin import (
 )
 from embervault_common.security.tokens import (
     compare_tokens,
+    extract_bearer_token,
     generate_secure_token,
     hash_token,
+    resolve_env_or_file,
 )
 from embervault_common.security.totp import (
     DEFAULT_ISSUER_NAME,
@@ -114,8 +116,10 @@ __all__ = [
     "set_default_key_ring",
     # Tokens
     "compare_tokens",
+    "extract_bearer_token",
     "generate_secure_token",
     "hash_token",
+    "resolve_env_or_file",
     # TLS Pinning
     "TLSCertificateParseError",
     "TLSFingerprintError",

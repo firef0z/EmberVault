@@ -1,6 +1,6 @@
 [project]
 name = "embervault-app"
-version = "1.0.0"
+version = "1.0.1"
 description = "EmberVault web GUI application"
 readme = "README.md"
 requires-python = ">=3.12"

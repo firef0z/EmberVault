@@ -54,6 +54,7 @@ services:
     environment:
       EMBERVAULT_ORCHESTRATOR_URL: http://orchestrator:8081
       PORTAL_SECRET_KEY: ${PORTAL_SECRET_KEY:-portal_demo_secret_key_32_chars_minimum}
+      EMBERVAULT_INTERNAL_API_TOKEN: ${EMBERVAULT_INTERNAL_API_TOKEN:-internal_api_token_very_secure_random_string_32}
       PORTAL_PORT: 8083
       EMBERVAULT_DEMO_MODE: "true"
 

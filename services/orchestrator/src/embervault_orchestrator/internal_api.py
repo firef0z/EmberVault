@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
 from embervault_common.observability import get_logger
+from embervault_common.security.tokens import compare_tokens, extract_bearer_token
 from embervault_db.repositories.execution_repository import ExecutionRepository
 from embervault_db.repositories.job_repository import JobRepository
 from embervault_db.repositories.proxy_repository import ProxyRepository
@@ -40,6 +41,42 @@ logger = get_logger("embervault_orchestrator.internal_api")
 
 internal_api = Blueprint("internal_api", __name__, url_prefix="/internal/v1")
 _PROXY_CLIENT: ProxyClient | None = None
+
+
+@internal_api.before_request
+def authenticate_internal_api() -> Response | None:
+    """Enforce Bearer token authentication on all /internal/v1/* endpoints."""
+    expected_token = str(current_app.config.get("INTERNAL_API_TOKEN") or "").strip()
+    settings = current_app.config.get("SETTINGS")
+    env = getattr(settings, "env", "dev")
+
+    if not expected_token:
+        if env == "prod" and not current_app.config.get("TESTING"):
+            return make_response(
+                jsonify(
+                    {
+                        "status": "error",
+                        "error": "service_misconfigured",
+                        "message": "Internal API token is not configured.",
+                    }
+                ),
+                503,
+            )
+        return None
+
+    provided = extract_bearer_token(request.headers.get("Authorization"))
+    if not provided or not compare_tokens(provided, expected_token):
+        return make_response(
+            jsonify(
+                {
+                    "status": "error",
+                    "error": "unauthorized",
+                    "message": "Invalid or missing internal API token.",
+                }
+            ),
+            401,
+        )
+    return None
 
 
 def get_proxy_client() -> ProxyClient:
@@ -111,7 +148,7 @@ def probe_proxy() -> Response:
                     "port": probe_req.port,
                     "status": "online",
                     "latency_ms": 1.5,
-                    "version": "1.0.0",
+                    "version": "1.0.1",
                     "rclone_version": "v1.66.0",
                     "os_family": "linux",
                     "arch": "x86_64",

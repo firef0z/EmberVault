@@ -163,7 +163,7 @@ def test_about_route(app_client: FlaskClient) -> None:
     res = app_client.get("/about")
     assert res.status_code == 200
     html = res.data.decode("utf-8")
-    assert "1.0.0" in html
+    assert "1.0.1" in html
     assert "embervault-orchestrator" in html
     assert "embervault-hook-runner" in html
     assert "embervault-portal" in html

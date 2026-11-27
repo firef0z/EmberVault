@@ -66,6 +66,7 @@ class FileSecretsSettingsSource(PydanticBaseSettingsSource):
             field_to_candidates[field_name] = candidates
 
         for field_name, candidates in field_to_candidates.items():
+            field_info = self.settings_cls.model_fields[field_name]
             for env_var in candidates:
                 if env_var in os.environ:
                     file_path_str = os.environ[env_var].strip()

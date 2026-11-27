@@ -853,15 +853,28 @@ class UserRepository:
 
         Returns the number of re-encrypted MFA factors.
         """
-        from embervault_common.security.crypto import reencrypt_blob
+        from embervault_common.security.crypto import DecryptionError, reencrypt_blob
         from embervault_db.models.auth import UserMfaFactor
 
         stmt = select(UserMfaFactor)
         factors = list(session.scalars(stmt).all())
         reencrypted_count = 0
         for f in factors:
-            aad = f"user_mfa:{f.user_id}".encode()
-            reencrypted = reencrypt_blob(f.secret_encrypted, new_key_id=new_key_id, aad=aad)
+            candidate_aads = (
+                f"user-totp:{f.user_id}".encode(),
+                f"user_mfa:{f.user_id}".encode(),
+            )
+            reencrypted: bytes | None = None
+            last_exc: Exception | None = None
+            for aad in candidate_aads:
+                try:
+                    reencrypted = reencrypt_blob(f.secret_encrypted, new_key_id=new_key_id, aad=aad)
+                    break
+                except DecryptionError as exc:
+                    last_exc = exc
+            if reencrypted is None:
+                assert last_exc is not None
+                raise last_exc
             if reencrypted != f.secret_encrypted:
                 f.secret_encrypted = reencrypted
                 reencrypted_count += 1

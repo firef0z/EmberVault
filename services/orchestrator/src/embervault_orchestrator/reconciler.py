@@ -360,7 +360,12 @@ class ExecutionReconciler:
                                 )
                             )
                         else:
-                            internal_token = os.environ.get("EMBERVAULT_INTERNAL_API_TOKEN", "")
+                            from embervault_common.security.tokens import resolve_env_or_file
+
+                            internal_token = resolve_env_or_file(
+                                "EMBERVAULT_INTERNAL_API_TOKEN",
+                                "EMBERVAULT_INTERNAL_API_TOKEN_FILE",
+                            )
                             executor = HookExecutor(
                                 default_timeout_s=timeout_s,
                                 runner_url=hook_runner_url,

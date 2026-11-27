@@ -482,3 +482,34 @@ def test_portal_service_unavailable_login_and_browse() -> None:
     )
     assert "orchestrator" not in dl_json["message"].lower()
     assert "192.168" not in dl_json["message"]
+
+
+def test_portal_orchestrator_client_sends_bearer_token() -> None:
+    """OrchestratorPortalClient must attach Authorization Bearer header when configured."""
+    from unittest.mock import MagicMock, patch
+
+    from embervault_portal.orchestrator_client import OrchestratorPortalClient
+
+    client = OrchestratorPortalClient(
+        base_url="http://orchestrator:8081",
+        internal_api_token="portal-internal-secret-token-32ch",
+    )
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"status": "ok"}
+
+    with (
+        patch("embervault_portal.orchestrator_client.requests.get", return_value=mock_resp) as mock_get,
+        patch("embervault_portal.orchestrator_client.requests.post", return_value=mock_resp) as mock_post,
+    ):
+        client.get_portal_branding()
+        mock_get.assert_called_once()
+        assert mock_get.call_args.kwargs["headers"]["Authorization"] == (
+            "Bearer portal-internal-secret-token-32ch"
+        )
+
+        client.validate_share("tok1", "user", "pass")
+        mock_post.assert_called_once()
+        assert mock_post.call_args.kwargs["headers"]["Authorization"] == (
+            "Bearer portal-internal-secret-token-32ch"
+        )

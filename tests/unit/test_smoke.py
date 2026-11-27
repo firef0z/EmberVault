@@ -7,42 +7,42 @@ def test_import_common() -> None:
     import embervault_common
 
     assert hasattr(embervault_common, "__version__")
-    assert embervault_common.__version__ == "1.0.0"
+    assert embervault_common.__version__ == "1.0.1"
 
 
 def test_import_db() -> None:
     import embervault_db
 
     assert hasattr(embervault_db, "__version__")
-    assert embervault_db.__version__ == "1.0.0"
+    assert embervault_db.__version__ == "1.0.1"
 
 
 def test_import_app() -> None:
     import embervault_app
 
     assert hasattr(embervault_app, "__version__")
-    assert embervault_app.__version__ == "1.0.0"
+    assert embervault_app.__version__ == "1.0.1"
 
 
 def test_import_orchestrator() -> None:
     import embervault_orchestrator
 
     assert hasattr(embervault_orchestrator, "__version__")
-    assert embervault_orchestrator.__version__ == "1.0.0"
+    assert embervault_orchestrator.__version__ == "1.0.1"
 
 
 def test_import_proxy() -> None:
     import embervault_proxy
 
     assert hasattr(embervault_proxy, "__version__")
-    assert embervault_proxy.__version__ == "1.0.0"
+    assert embervault_proxy.__version__ == "1.0.1"
 
 
 def test_import_portal() -> None:
     import embervault_portal
 
     assert hasattr(embervault_portal, "__version__")
-    assert embervault_portal.__version__ == "1.0.0"
+    assert embervault_portal.__version__ == "1.0.1"
 
 
 def test_proxy_has_no_db_dependency() -> None:

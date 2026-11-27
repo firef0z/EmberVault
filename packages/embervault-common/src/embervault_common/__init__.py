@@ -13,7 +13,7 @@ from embervault_common.version import (
     parse_semver,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 
 __all__ = [
     "__version__",
